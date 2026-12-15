@@ -16,28 +16,22 @@ class ModelOption:
 
 CURATED_MODEL_OPTIONS: tuple[ModelOption, ...] = (
     ModelOption(
-        label="Qwen 2.5 7B · Default (Rag Model)",
+        label="Qwen 2.5 7B",
         model_id="qwen2.5:7b",
-        description_en="Default model from Rag Model — strongest reasoning & bilingual answers",
-        description_km="ម៉ូដែលលំនាំដើមពី Rag Model — ការវិភាគខ្លាំង និងឆ្លើយពីរភាសាល្អបំផុត",
-    ),
-    ModelOption(
-        label="Qwen 2.5 3B · Fast",
-        model_id="qwen2.5:3b",
-        description_en="Fast lightweight multilingual model",
-        description_km="ម៉ូដែលស្រាល និងលឿន សម្រាប់ច្រើនភាសា",
-    ),
-    ModelOption(
-        label="SeaLLM v2.5 7B · Best Khmer",
-        model_id="seallm-7b-v2.5",
-        description_en="Specialized for Khmer & Southeast Asian languages",
-        description_km="ជំនាញភាសាខ្មែរ និងភាសាអាស៊ីអាគ្នេយ៍",
+        description_en="Default model from Rag Model — strongest reasoning & RAG citations",
+        description_km="ម៉ូដែលលំនាំដើមពី Rag Model — ការវិភាគខ្លាំង និងប្រភពយោងច្បាស់",
     ),
     ModelOption(
         label="Gemma 3 4B",
         model_id="gemma3:4b",
-        description_en="Balanced quality & speed from Google",
-        description_km="គុណភាព និងល្បឿនមានតុល្យភាព",
+        description_en="Balanced quality & speed — strong Khmer & English",
+        description_km="គុណភាព និងល្បឿនល្អ — ពូកែភាសាខ្មែរ និងអង់គ្លេស",
+    ),
+    ModelOption(
+        label="Qwen 2.5 3B",
+        model_id="qwen2.5:3b",
+        description_en="Fast lightweight local model",
+        description_km="ម៉ូដែលស្រាល និងលឿន",
     ),
 )
 
