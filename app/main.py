@@ -61,7 +61,7 @@ async def lifespan(_app: FastAPI):
 
 def create_app(service: RAGService | None = None) -> FastAPI:
     app = FastAPI(
-        title="RAG Studio API",
+        title="Studio Reviewer API",
         description="Bilingual (Khmer & English) Ollama RAG backend powered by FastAPI.",
         version="1.0.0",
         lifespan=lifespan,
