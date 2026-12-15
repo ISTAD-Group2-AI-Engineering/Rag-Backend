@@ -1,0 +1,80 @@
+# Python & testing
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local runtime & SQLite databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets, env files, credentials & Keycloak
+.env
+.env.*
+.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*secret*
+*credential*
+*token*
+keycloak*
+
+# Documentation files
+*.md
+
+# Datasets, archives & vector/model binaries
+datasets/
+*.csv
+*.tsv
+*.jsonl
+*.parquet
+*.npy
+*.npz
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.rar
+hf_cache/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.gguf
+*.ckpt
+*.h5
+
+# Media & PDFs
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.svg
+*.ico
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.mp3
+*.wav
+*.flac
+
+# IDE / editor & OS files
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
