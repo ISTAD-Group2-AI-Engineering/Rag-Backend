@@ -11,7 +11,7 @@ from pathlib import Path
 
 from app.config import SETTINGS, Settings
 from app.core.chunking import build_chunks
-from app.core.llm import OllamaClient, OllamaError
+from app.core.llm import OllamaClient, OllamaError, validate_citations
 from app.core.models import Hit
 from app.core.pdf_loader import (
     PDFExtractionError,
@@ -476,6 +476,10 @@ class RAGService:
                 yield f"event: token\ndata: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
 
             full_text = "".join(parts).strip()
+            if not full_text:
+                raise OllamaError("Ollama returned an empty response. Try again.", status_code=502)
+            if hits:
+                full_text = validate_citations(full_text, hits, strict=False)
             latency_ms = int((time.perf_counter() - started) * 1000)
 
             assistant_msg = self.db.add_message(

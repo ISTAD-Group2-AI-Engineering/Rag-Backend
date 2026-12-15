@@ -1,7 +1,8 @@
-"""Step 4: Bilingual (Khmer & English) prompt building and Ollama HTTP client (sync + streaming)."""
+"""Step 4: Prompt building (aligned with Rag Model/Rag-app + Khmer/English support), citation validation, and Ollama calls."""
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 
 import httpx
@@ -9,21 +10,25 @@ import httpx
 from app.config import SETTINGS
 from app.core.models import Hit
 
-PROMPT_TEMPLATE = """You answer questions using ONLY the supplied document excerpts.
-Rules:
-1. If the excerpts do not contain enough information, clearly state that you cannot find the answer in the uploaded documents.
-2. Do not invent facts or citations. Cite supporting excerpts as [Source 1], [Source 2], etc.
-3. Match the user's language strictly: if the user asks in Khmer (ភាសាខ្មែរ), reply in clear, natural, accurate Khmer (do not mix Chinese or unrelated scripts). If the user asks in English, reply in English.
+PROMPT_TEMPLATE = """You are a helpful, accurate assistant.
 
-DOCUMENT EXCERPTS:
+DOCUMENT CONTEXT (use only for questions about uploaded documents):
 {context}
-
-USER QUESTION:
+{history_block}
+QUESTION:
 {question}
 
-Answer clearly and concisely with [Source N] citations:"""
+First identify what the user is asking:
+- For a general question or task unrelated to the uploaded documents, answer directly from general knowledge. Do not mention retrieved passages or say document evidence is missing.
+- For questions about uploaded documents, use only the supplied passages for document claims. Cite claims with the exact bracketed labels, including document name and page (e.g., [Source 1: filename.pdf, page 2]). If evidence is missing or incomplete, explain that limitation; never guess document contents or fabricate citations.
+- For mixed questions, separate what the document says from general explanation.
+- If sources conflict, describe the conflict and cite each relevant source.
+- Do not claim to browse or search an external website. If asked how to find something on a website, give practical steps instead.
+- Do not summarize the document unless asked. Be concise and acknowledge uncertainty.
+- Match the user's language strictly: if the user asks in Khmer (ភាសាខ្មែរ), reply in clear, natural, accurate Khmer without mixing unrelated scripts. If the user asks in English, reply in English.
+"""
 
-GENERAL_PROMPT_TEMPLATE = """You are a helpful, accurate, concise AI assistant (like Claude or ChatGPT).
+GENERAL_PROMPT_TEMPLATE = """You are a helpful, accurate, concise AI assistant.
 Match the user's language strictly: if the user writes in Khmer (ភាសាខ្មែរ), reply in natural, accurate Khmer without mixing unrelated scripts. If the user writes in English, reply in English.
 {history_block}
 USER QUESTION:
@@ -31,37 +36,90 @@ USER QUESTION:
 
 ANSWER:"""
 
+SOURCE_CITATION_PATTERN = re.compile(r"\[Source\s+(\d+)(?::[^\]]*)?\]")
+
 
 class OllamaError(RuntimeError):
-    """Raised when communicating with Ollama fails."""
+    """Raised when communicating with Ollama fails or produces an invalid response."""
 
     def __init__(self, message: str, status_code: int = 502):
         super().__init__(message)
         self.status_code = status_code
 
 
-def build_prompt(question: str, hits: list[Hit], overview: bool = False) -> str:
-    blocks = [
-        f"[Source {i}: {h.chunk.source}, page {h.chunk.page}]\n{h.chunk.text}"
-        for i, h in enumerate(hits, start=1)
-    ]
-    prompt = PROMPT_TEMPLATE.format(context="\n\n".join(blocks), question=question)
-    if overview and hits:
-        prompt += (
-            "\n\nFor this overview/summary request, synthesize the main subject, purpose, key points, "
-            "and conclusions supported by these passages. Cite the supplied [Source N] labels. "
-            "If the excerpts are a sample of a larger document, briefly note that."
-        )
-    return prompt
-
-
-def build_general_prompt(question: str, history: list[dict] | None = None) -> str:
+def _format_history_block(history: list[dict] | None) -> str:
     lines: list[str] = []
     for msg in (history or [])[-6:]:
         role = "User" if msg["role"] == "user" else "Assistant"
         lines.append(f"{role}: {msg['content']}")
-    history_block = ("\nCONVERSATION HISTORY:\n" + "\n".join(lines) + "\n") if lines else ""
-    return GENERAL_PROMPT_TEMPLATE.format(history_block=history_block, question=question)
+    return ("\nCONVERSATION HISTORY:\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def build_prompt(
+    question: str,
+    hits: list[Hit],
+    overview: bool = False,
+    history: list[dict] | None = None,
+) -> str:
+    """Build a grounded prompt following Rag Model/Rag-app rules; citations are numbered for these passages only."""
+    if hits:
+        blocks = [
+            f"[Source {i}: {h.chunk.source}, page {h.chunk.page}]\n{h.chunk.text}"
+            for i, h in enumerate(hits, start=1)
+        ]
+        context = "\n\n".join(blocks)
+    else:
+        context = "No relevant document passages were retrieved."
+
+    prompt = PROMPT_TEMPLATE.format(
+        context=context,
+        history_block=_format_history_block(history),
+        question=question,
+    )
+
+    if overview and hits:
+        prompt += (
+            "\nFor this overview request, synthesize the main subject, purpose, key points, and "
+            "conclusions supported by these passages. Cite the supplied source labels. These "
+            "passages may be a sample, not the entire document; state any resulting limitation.\n"
+        )
+
+    return prompt
+
+
+def build_general_prompt(question: str, history: list[dict] | None = None) -> str:
+    return GENERAL_PROMPT_TEMPLATE.format(
+        history_block=_format_history_block(history),
+        question=question,
+    )
+
+
+def validate_citations(answer: str, hits: list[Hit], strict: bool = True) -> str:
+    """Expand shorthand [Source N] citations to [Source N: file, page X] and verify labels against hits."""
+
+    def replace_citation(match: re.Match[str]) -> str:
+        source_number = int(match.group(1))
+        if source_number < 1 or source_number > len(hits):
+            if strict:
+                raise OllamaError(
+                    "The model returned a citation that was not in the retrieved passages.",
+                    status_code=502,
+                )
+            return match.group(0)
+
+        hit = hits[source_number - 1]
+        expected = f"[Source {source_number}: {hit.chunk.source}, page {hit.chunk.page}]"
+        citation = match.group(0)
+        if ":" in citation and citation != expected:
+            if strict:
+                raise OllamaError(
+                    "The model returned a citation with incorrect document or page details.",
+                    status_code=502,
+                )
+            return expected
+        return expected
+
+    return SOURCE_CITATION_PATTERN.sub(replace_citation, answer)
 
 
 class OllamaClient:
@@ -122,20 +180,27 @@ class OllamaClient:
             },
         }
 
-    def generate(self, prompt: str, model_name: str) -> str:
+    def generate(self, prompt: str, model_name: str | None = None) -> str:
+        model = model_name or SETTINGS.default_llm
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(
                     f"{self.base_url}/api/generate",
-                    json=self._payload(prompt, model_name, stream=False),
+                    json=self._payload(prompt, model, stream=False),
                 )
                 if resp.status_code == 404:
                     raise OllamaError(
-                        f"Model '{model_name}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model_name}`).",
+                        f"Model '{model}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model}`).",
                         status_code=404,
                     )
                 resp.raise_for_status()
-                return resp.json().get("response", "").strip()
+                data = resp.json()
+                if not isinstance(data, dict) or not isinstance(data.get("response"), str):
+                    raise OllamaError("Ollama returned an invalid response.", status_code=502)
+                answer = data["response"].strip()
+                if not answer:
+                    raise OllamaError("Ollama returned an empty response. Try again.", status_code=502)
+                return answer
         except OllamaError:
             raise
         except httpx.ConnectError as exc:
@@ -145,23 +210,24 @@ class OllamaClient:
             ) from exc
         except httpx.TimeoutException as exc:
             raise OllamaError(
-                "Ollama timed out while generating the answer. Try a smaller model or shorter question.",
+                f"Ollama did not respond within {self.timeout} seconds. Try a smaller model or shorter question.",
                 status_code=504,
             ) from exc
         except httpx.HTTPError as exc:
             raise OllamaError("Ollama returned an unexpected error.", status_code=502) from exc
 
-    def stream_generate(self, prompt: str, model_name: str) -> Iterator[str]:
+    def stream_generate(self, prompt: str, model_name: str | None = None) -> Iterator[str]:
+        model = model_name or SETTINGS.default_llm
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 with client.stream(
                     "POST",
                     f"{self.base_url}/api/generate",
-                    json=self._payload(prompt, model_name, stream=True),
+                    json=self._payload(prompt, model, stream=True),
                 ) as resp:
                     if resp.status_code == 404:
                         raise OllamaError(
-                            f"Model '{model_name}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model_name}`).",
+                            f"Model '{model}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model}`).",
                             status_code=404,
                         )
                     resp.raise_for_status()

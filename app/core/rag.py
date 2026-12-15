@@ -1,11 +1,11 @@
-"""RAG query planning and execution supporting Auto, Strict RAG, and General Chat modes."""
+"""RAG query planning and execution aligned with Rag Model/Rag-app (Auto, Strict RAG, General + Overview)."""
 from __future__ import annotations
 
-from collections.abc import Iterator
 import re
+from collections.abc import Iterator
 
 from app.config import SETTINGS
-from app.core.llm import OllamaClient, build_general_prompt, build_prompt
+from app.core.llm import OllamaClient, build_general_prompt, build_prompt, validate_citations
 from app.core.models import Answer, Hit
 from app.core.retrieval import Embedder, VectorIndex
 
@@ -45,7 +45,7 @@ def not_found_message(question: str, ui_language: str = "en") -> str:
 
 
 def build_search_query(question: str, previous_question: str | None) -> str:
-    """Short follow-ups borrow context from the previous user question."""
+    """Short follow-ups borrow context from the previous user question (except overview requests)."""
     if (
         previous_question
         and len(question.split()) < SETTINGS.short_question_words
@@ -68,8 +68,10 @@ def prepare_generation(
     doc_ids: set[int] | None = None,
 ) -> tuple[str | None, list[Hit], str, str | None]:
     """
-    Decide retrieval and prompt.
-    Returns (prompt_or_none, hits, resolved_mode, static_answer_or_none).
+    Follows Rag Model/Rag-app flow:
+      - 'general': direct assistant prompt without retrieval.
+      - 'auto': overview sampling or cosine search (with Rag-app unified prompt even when hits=[]).
+      - 'rag': strict document-only RAG; returns localized NOT_FOUND if no hits meet min_score.
     """
     if mode == "general":
         return build_general_prompt(question, history), [], "general", None
@@ -86,10 +88,11 @@ def prepare_generation(
             hits = index.search(query, embedder, top_k, min_score, doc_ids=doc_ids)
 
     if hits:
-        return build_prompt(question, hits, overview=overview), hits, "rag", None
+        return build_prompt(question, hits, overview=overview, history=history), hits, "rag", None
 
     if mode == "auto":
-        return build_general_prompt(question, history), [], "general", None
+        # Follow Rag Model/Rag-app unified prompt so model cleanly separates general vs missing document evidence
+        return build_prompt(question, [], overview=False, history=history), [], "general", None
 
     return None, [], "not_found", not_found_message(question, ui_language)
 
@@ -123,6 +126,8 @@ def answer_question(
     if static_answer is not None or prompt is None:
         return Answer(text=static_answer or NOT_FOUND_EN, hits=[], mode=resolved_mode)
     text = ollama.generate(prompt, model_name)
+    if hits:
+        text = validate_citations(text, hits, strict=False)
     return Answer(text=text, hits=hits, mode=resolved_mode)
 
 

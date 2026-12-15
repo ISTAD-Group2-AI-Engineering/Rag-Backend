@@ -53,7 +53,7 @@ class FakeOllamaClient:
 
     def generate(self, prompt: str, model_name: str) -> str:
         self.calls.append((model_name, prompt))
-        if "DOCUMENT EXCERPTS" in prompt:
+        if "[Source 1:" in prompt:
             return "According to the document, leave policy allows 18 days [Source 1]."
         return "Hello! I am ready to help."
 
@@ -221,7 +221,7 @@ def test_chat_stream_sse_and_conversations(client: TestClient):
 
     msgs = client.get(f"/api/conversations/{conv_id}/messages").json()
     assert len(msgs) == 2
-    assert msgs[1]["content"] == "Streamed answer [Source 1]."
+    assert msgs[1]["content"] == "Streamed answer [Source 1: uni.pdf, page 1]."
 
     assert client.delete(f"/api/conversations/{conv_id}").status_code == 204
     assert client.get(f"/api/conversations/{conv_id}/messages").status_code == 404
@@ -369,6 +369,36 @@ def test_slide_pdf_detection_and_page_image_preview(client: TestClient):
     # Out-of-range slide returns 404
     assert client.get(f"/api/documents/{doc_id}/pages/99/image").status_code == 404
     assert client.get(f"/api/documents/{doc_id}/pages/0/image").status_code == 400
+
+
+def test_rag_app_prompt_and_citation_validation():
+    from app.core.llm import OllamaError, build_prompt, validate_citations
+    from app.core.models import Chunk, Hit
+
+    hits = [Hit(Chunk("manual.pdf", page=2, chunk_id=0, text="Local inference details."), 0.91)]
+
+    # Prompt matches Rag Model/Rag-app rules
+    prompt = build_prompt("What does this say, and how does RAG work generally?", hits)
+    assert "For mixed questions, separate what the document says" in prompt
+    assert "[Source 1: manual.pdf, page 2]" in prompt
+
+    overview_prompt = build_prompt("Summarize this document", hits, overview=True)
+    assert "may be a sample, not the entire document" in overview_prompt
+
+    empty_prompt = build_prompt("What is photosynthesis?", [])
+    assert "No relevant document passages were retrieved." in empty_prompt
+    assert "answer directly from general knowledge" in empty_prompt
+
+    # Citation expansion & strict validation
+    assert (
+        validate_citations("Supported claim [Source 1].", hits)
+        == "Supported claim [Source 1: manual.pdf, page 2]."
+    )
+    with pytest.raises(OllamaError, match="not in the retrieved passages"):
+        validate_citations("Bad [Source 2].", hits, strict=True)
+    with pytest.raises(OllamaError, match="incorrect document or page"):
+        validate_citations("Wrong [Source 1: other.pdf, page 9].", hits, strict=True)
+
 
 
 
