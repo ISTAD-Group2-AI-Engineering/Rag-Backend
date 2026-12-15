@@ -103,6 +103,7 @@ class RAGService:
             self.index: VectorIndex | QdrantVectorStore = QdrantVectorStore(
                 url=self.settings.qdrant_url,
                 collection_name=self.settings.qdrant_collection,
+                api_key=self.settings.qdrant_api_key or None,
             )
         else:
             self.vector_db_kind = "local"

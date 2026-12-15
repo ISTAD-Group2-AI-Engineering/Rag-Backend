@@ -12,12 +12,22 @@ from app.core.retrieval import Embedder
 class QdrantVectorStore:
     """Fast persistent Vector DB backed by Qdrant (Cosine HNSW + doc_id/folder_name payload indexes)."""
 
-    def __init__(self, url: str, collection_name: str = "rag_chunks", timeout: float = 15.0):
+    def __init__(
+        self,
+        url: str,
+        collection_name: str = "rag_chunks",
+        api_key: str | None = None,
+        timeout: float = 15.0,
+    ):
         from qdrant_client import QdrantClient
 
         self.url = url.rstrip("/")
         self.collection_name = collection_name
-        self.client = QdrantClient(url=self.url, timeout=timeout)
+        self.client = QdrantClient(
+            url=self.url,
+            api_key=api_key or None,
+            timeout=timeout,
+        )
         self._collection_ready = False
 
     def is_reachable(self) -> bool:

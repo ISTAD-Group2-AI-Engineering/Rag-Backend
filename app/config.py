@@ -77,8 +77,9 @@ class Settings:
     # Embeddings (multilingual-e5-small supports Khmer + English natively)
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
 
-    # Vector Database (Qdrant in Docker; empty falls back to local file-backed VectorIndex)
+    # Vector Database (Qdrant in Docker or Qdrant Cloud; empty falls back to local file-backed VectorIndex)
     qdrant_url: str = os.getenv("QDRANT_URL", "").strip()
+    qdrant_api_key: str = os.getenv("QDRANT_API_KEY", "").strip()
     qdrant_collection: str = os.getenv("QDRANT_COLLECTION", "rag_chunks")
 
     # Chunking
