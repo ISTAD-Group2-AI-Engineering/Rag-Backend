@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app.config import SETTINGS
 from app.core.llm import OllamaError
@@ -215,6 +215,38 @@ def create_app(service: RAGService | None = None) -> FastAPI:
         if content is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
         return content
+
+    @app.get(
+        "/api/documents/{doc_id}/pages/{page_number}/image",
+        tags=["Documents"],
+    )
+    async def get_document_page_image(
+        doc_id: int,
+        page_number: int,
+        svc: RAGService = Depends(get_service),
+    ):
+        if page_number < 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Page number must be >= 1.",
+            )
+        try:
+            png_bytes = await asyncio.to_thread(svc.get_document_page_image, doc_id, page_number)
+        except IndexError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Slide/page number out of range.",
+            ) from exc
+        if png_bytes is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="PDF file not found for visual slide preview.",
+            )
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @app.delete("/api/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT, tags=["Documents"])
     def delete_document(doc_id: int, svc: RAGService = Depends(get_service)):

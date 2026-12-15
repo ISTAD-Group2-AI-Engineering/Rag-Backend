@@ -8,9 +8,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install minimal runtime packages and curl for container healthcheck
+# Install minimal runtime packages, curl for healthcheck, and Tesseract OCR (English + Khmer) for image-based PDF slides
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    tesseract-ocr \
+    tesseract-ocr-khm \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

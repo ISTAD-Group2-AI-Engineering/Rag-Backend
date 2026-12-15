@@ -13,7 +13,12 @@ from app.config import SETTINGS, Settings
 from app.core.chunking import build_chunks
 from app.core.llm import OllamaClient, OllamaError
 from app.core.models import Hit
-from app.core.pdf_loader import PDFExtractionError, extract_pages
+from app.core.pdf_loader import (
+    PDFExtractionError,
+    extract_pages,
+    is_slide_pdf,
+    render_page_png,
+)
 from app.core.qdrant_store import QdrantVectorStore
 from app.core.rag import answer_question, stream_answer_question
 from app.core.retrieval import Embedder, VectorIndex
@@ -251,32 +256,45 @@ class RAGService:
     def list_documents(self) -> list[dict]:
         return [{**d, "already_indexed": False} for d in self.db.list_documents()]
 
+    def _resolve_stored_pdf(self, doc: dict) -> Path | None:
+        uploads_root = self.settings.uploads_dir.resolve()
+        candidate = (uploads_root / f"{doc['id']}_{doc['filename']}").resolve()
+        if candidate.parent == uploads_root and candidate.exists() and candidate.is_file():
+            return candidate
+        return None
+
     def get_document_content(self, doc_id: int) -> dict | None:
         doc = self.db.get_document(doc_id)
         if not doc:
             return None
 
         pages_out: list[dict] = []
-        uploads_root = self.settings.uploads_dir.resolve()
-        candidate = (uploads_root / f"{doc_id}_{doc['filename']}").resolve()
+        slide_mode = False
+        stored_pdf = self._resolve_stored_pdf(doc)
 
-        # Primary source: original stored PDF on disk (exact full page text)
-        if candidate.parent == uploads_root and candidate.exists() and candidate.is_file():
+        # Primary source: original stored PDF on disk (exact full page/slide text)
+        if stored_pdf is not None:
             try:
-                extracted = extract_pages(doc["filename"], candidate.read_bytes())
+                pdf_bytes = stored_pdf.read_bytes()
+                slide_mode = is_slide_pdf(pdf_bytes)
+                extracted = extract_pages(doc["filename"], pdf_bytes, enable_ocr=False)
                 pages_out = [{"page": p.page, "text": p.text} for p in extracted]
             except PDFExtractionError:
                 pages_out = []
 
-        # Fallback: reconstruct pages from indexed chunks in Qdrant / VectorIndex
-        if not pages_out:
-            chunks = self.index.get_document_chunks(doc_id)
+        # Merge fallback chunks from Qdrant/VectorIndex for any OCR-only slides missing direct text
+        chunks = self.index.get_document_chunks(doc_id)
+        if chunks:
             by_page: dict[int, list[str]] = {}
             for chunk in chunks:
                 by_page.setdefault(chunk.page, []).append(chunk.text)
+            existing_pages = {p["page"]: p["text"] for p in pages_out}
+            for page_num, texts in sorted(by_page.items()):
+                if page_num not in existing_pages or not existing_pages[page_num].strip():
+                    existing_pages[page_num] = "\n\n".join(texts)
             pages_out = [
-                {"page": page_num, "text": "\n\n".join(texts)}
-                for page_num, texts in sorted(by_page.items())
+                {"page": page_num, "text": text}
+                for page_num, text in sorted(existing_pages.items())
             ]
 
         return {
@@ -285,8 +303,19 @@ class RAGService:
             "folder_name": doc.get("folder_name", ""),
             "page_count": doc["page_count"],
             "chunk_count": doc["chunk_count"],
+            "is_slide": slide_mode,
+            "has_pdf_file": stored_pdf is not None,
             "pages": pages_out,
         }
+
+    def get_document_page_image(self, doc_id: int, page_number: int) -> bytes | None:
+        doc = self.db.get_document(doc_id)
+        if not doc:
+            return None
+        stored_pdf = self._resolve_stored_pdf(doc)
+        if stored_pdf is None:
+            return None
+        return render_page_png(stored_pdf.read_bytes(), page_number=page_number, dpi=150)
 
     def delete_document(self, doc_id: int) -> bool:
         doc = self.db.get_document(doc_id)

@@ -79,6 +79,8 @@ class DocumentContentResponse(BaseModel):
     folder_name: str = ""
     page_count: int
     chunk_count: int
+    is_slide: bool = False
+    has_pdf_file: bool = False
     pages: list[DocumentPageItem] = Field(default_factory=list)
 
 

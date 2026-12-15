@@ -335,5 +335,42 @@ def test_folder_upload_stores_sanitized_folder_name(client: TestClient):
     assert client.get("/api/documents/99999/content").status_code == 404
 
 
+def test_slide_pdf_detection_and_page_image_preview(client: TestClient):
+    # Create a 2-slide landscape presentation PDF (16:9 ratio: 960 x 540 pt)
+    doc = fitz.open()
+    slide1 = doc.new_page(width=960, height=540)
+    slide1.insert_text((72, 100), "Slide 1: Security Patterns Overview")
+    slide2 = doc.new_page(width=960, height=540)
+    slide2.insert_text((72, 100), "Slide 2: Authentication and Access Control")
+    slide_bytes = doc.tobytes()
+    doc.close()
+
+    up = client.post(
+        "/api/documents/upload",
+        files={"file": ("security_slides.pdf", slide_bytes, "application/pdf")},
+    )
+    assert up.status_code == 201
+    doc_id = up.json()["id"]
+
+    content = client.get(f"/api/documents/{doc_id}/content")
+    assert content.status_code == 200
+    body = content.json()
+    assert body["is_slide"] is True
+    assert body["has_pdf_file"] is True
+    assert len(body["pages"]) == 2
+    assert "Security Patterns Overview" in body["pages"][0]["text"]
+
+    # Visual slide PNG endpoint returns valid PNG bytes
+    img = client.get(f"/api/documents/{doc_id}/pages/1/image")
+    assert img.status_code == 200
+    assert img.headers["content-type"] == "image/png"
+    assert img.content.startswith(b"\x89PNG")
+
+    # Out-of-range slide returns 404
+    assert client.get(f"/api/documents/{doc_id}/pages/99/image").status_code == 404
+    assert client.get(f"/api/documents/{doc_id}/pages/0/image").status_code == 400
+
+
+
 
 
