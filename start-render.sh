@@ -21,16 +21,22 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 
-# Pull default model in the background so Render's HTTP port binds immediately
-MODEL_TO_PULL="${OLLAMA_AUTO_PULL_MODEL:-${DEFAULT_LLM:-gemma3:4b}}"
-if [ -n "$MODEL_TO_PULL" ]; then
+# Pull configured model(s) in the background so Render's HTTP port binds immediately.
+# Supports comma-separated list in OLLAMA_AUTO_PULL_MODELS (default: 3 lightweight 2GB-safe models).
+MODELS_RAW="${OLLAMA_AUTO_PULL_MODELS:-${OLLAMA_AUTO_PULL_MODEL:-gemma3:1b,qwen2.5:1.5b,qwen2.5:0.5b}}"
+if [ -n "$MODELS_RAW" ]; then
   (
-    if ! ollama list 2>/dev/null | grep -q "^${MODEL_TO_PULL}"; then
-      echo "[render] Pulling Ollama model '${MODEL_TO_PULL}' in background..."
-      ollama pull "${MODEL_TO_PULL}" && echo "[render] Model '${MODEL_TO_PULL}' is ready." || echo "[render] Warning: failed to pull '${MODEL_TO_PULL}'."
-    else
-      echo "[render] Model '${MODEL_TO_PULL}' already present on disk."
-    fi
+    IFS=',' read -ra MODEL_LIST <<< "$MODELS_RAW"
+    for raw_model in "${MODEL_LIST[@]}"; do
+      model="$(echo "$raw_model" | xargs)"
+      [ -z "$model" ] && continue
+      if ! ollama list 2>/dev/null | grep -q "^${model}"; then
+        echo "[render] Pulling Ollama model '${model}' in background..."
+        ollama pull "${model}" && echo "[render] Model '${model}' is ready." || echo "[render] Warning: failed to pull '${model}'."
+      else
+        echo "[render] Model '${model}' already present on disk."
+      fi
+    done
   ) &
 fi
 

@@ -16,10 +16,28 @@ class ModelOption:
 
 CURATED_MODEL_OPTIONS: tuple[ModelOption, ...] = (
     ModelOption(
+        label="Gemma 3 1B",
+        model_id="gemma3:1b",
+        description_en="Fast & lightweight — best Khmer & English for cloud",
+        description_km="ស្រាល និងលឿន — ល្អបំផុតសម្រាប់ភាសាខ្មែរ និងអង់គ្លេស",
+    ),
+    ModelOption(
+        label="Qwen 2.5 1.5B",
+        model_id="qwen2.5:1.5b",
+        description_en="Strong lightweight reasoning & RAG citations",
+        description_km="ការវិភាគល្អ និងប្រភពយោងច្បាស់ សម្រាប់ម៉ូដែលស្រាល",
+    ),
+    ModelOption(
+        label="Qwen 2.5 0.5B",
+        model_id="qwen2.5:0.5b",
+        description_en="Ultra-fast minimal model for quick answers",
+        description_km="លឿនបំផុត សម្រាប់ចម្លើយរហ័ស",
+    ),
+    ModelOption(
         label="Qwen 2.5 7B",
         model_id="qwen2.5:7b",
-        description_en="Default model from Rag Model — strongest reasoning & RAG citations",
-        description_km="ម៉ូដែលលំនាំដើមពី Rag Model — ការវិភាគខ្លាំង និងប្រភពយោងច្បាស់",
+        description_en="Default local model from Rag Model — strongest reasoning",
+        description_km="ម៉ូដែលលំនាំដើមពី Rag Model — ការវិភាគខ្លាំងបំផុត",
     ),
     ModelOption(
         label="Gemma 3 4B",

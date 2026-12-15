@@ -7,8 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/data/hf_cache \
     OLLAMA_MODELS=/app/data/ollama \
     OLLAMA_BASE_URL=http://127.0.0.1:11434 \
-    DEFAULT_LLM=gemma3:4b \
-    OLLAMA_AUTO_PULL_MODEL=gemma3:4b
+    DEFAULT_LLM=gemma3:1b \
+    OLLAMA_NUM_CTX=2048 \
+    OLLAMA_AUTO_PULL_MODELS=gemma3:1b,qwen2.5:1.5b,qwen2.5:0.5b
 
 WORKDIR /app
 

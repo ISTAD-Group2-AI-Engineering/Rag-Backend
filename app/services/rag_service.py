@@ -146,8 +146,12 @@ class RAGService:
         reachable, installed = self.ollama.list_installed_models()
         items: list[dict] = []
         seen_ids: set[str] = set()
+        show_only_installed = bool(installed)
 
         for opt in self.settings.model_options:
+            is_ready = _model_is_installed(opt.model_id, installed)
+            if show_only_installed and not is_ready:
+                continue
             seen_ids.add(opt.model_id)
             seen_ids.add(f"{opt.model_id}:latest")
             items.append(
@@ -156,7 +160,7 @@ class RAGService:
                     "model_id": opt.model_id,
                     "description_en": opt.description_en,
                     "description_km": opt.description_km,
-                    "installed": _model_is_installed(opt.model_id, installed),
+                    "installed": is_ready,
                     "is_curated": True,
                 }
             )
