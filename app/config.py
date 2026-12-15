@@ -60,7 +60,7 @@ def _env_origins(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     raw = os.getenv(name)
     if not raw:
         return default
-    origins = tuple(item.strip() for item in raw.split(",") if item.strip())
+    origins = tuple(item.strip().rstrip("/") for item in raw.split(",") if item.strip())
     return origins or default
 
 
@@ -98,7 +98,11 @@ class Settings:
     max_upload_mb: int = _env_int("MAX_UPLOAD_MB", 25)
     cors_origins: tuple[str, ...] = _env_origins(
         "CORS_ORIGINS",
-        ("http://localhost:3000", "http://127.0.0.1:3000"),
+        (
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "https://studioreviewer.vercel.app",
+        ),
     )
 
     @property
