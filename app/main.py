@@ -24,6 +24,7 @@ from app.schemas import (
     FeedbackRequest,
     HealthResponse,
     MessageResponse,
+    ModelPullJobResponse,
     ModelsResponse,
     PullModelRequest,
     UploadFileError,
@@ -96,9 +97,36 @@ def create_app(service: RAGService | None = None) -> FastAPI:
     def list_models(svc: RAGService = Depends(get_service)):
         return svc.list_models()
 
-    @app.post("/api/models/pull", tags=["Models"])
+    @app.post(
+        "/api/models/pull",
+        response_model=ModelPullJobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["Models"],
+    )
     def pull_model(payload: PullModelRequest, svc: RAGService = Depends(get_service)):
-        return svc.pull_model(payload.model)
+        try:
+            return svc.start_model_pull(payload.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/models/pull/status",
+        response_model=list[ModelPullJobResponse],
+        tags=["Models"],
+    )
+    def pull_model_status(svc: RAGService = Depends(get_service)):
+        return svc.get_pull_jobs()
+
+    @app.delete(
+        "/api/models/{model_name:path}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        tags=["Models"],
+    )
+    def delete_model(model_name: str, svc: RAGService = Depends(get_service)):
+        try:
+            svc.delete_model(model_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     # ---------- Documents ----------
 

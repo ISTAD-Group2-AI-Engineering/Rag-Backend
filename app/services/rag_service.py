@@ -25,6 +25,7 @@ from app.core.retrieval import Embedder, VectorIndex
 from app.db import RAGDatabase
 
 SAFE_FILENAME_RE = re.compile(r"[^\w\-. \u1780-\u17FF]+", re.UNICODE)
+VALID_MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
 
 
 def sanitize_filename(filename: str) -> str:
@@ -97,6 +98,8 @@ class RAGService:
         )
         self._lock = threading.RLock()
         self._embedder_lock = threading.Lock()
+        self._pull_lock = threading.Lock()
+        self._pull_jobs: dict[str, dict] = {}
         self._embedder: Embedder | None = embedder
         if self.settings.qdrant_url:
             self.vector_db_kind = "qdrant"
@@ -185,9 +188,76 @@ class RAGService:
             "models": items,
         }
 
-    def pull_model(self, model_name: str) -> dict:
-        result = self.ollama.pull_model(model_name.strip())
-        return {"model": model_name.strip(), "status": result.get("status", "success")}
+    def _validate_model_name(self, model_name: str) -> str:
+        cleaned = (model_name or "").strip()
+        if not VALID_MODEL_NAME_RE.match(cleaned):
+            raise ValueError(
+                "Invalid Ollama model name. Use standard model tags such as 'gemma3:1b' or 'qwen2.5:1.5b'."
+            )
+        return cleaned
+
+    def start_model_pull(self, model_name: str) -> dict:
+        clean_name = self._validate_model_name(model_name)
+
+        with self._pull_lock:
+            existing = self._pull_jobs.get(clean_name)
+            if existing and existing["state"] == "pulling":
+                return dict(existing)
+
+            job = {
+                "model": clean_name,
+                "state": "pulling",
+                "status": "starting download...",
+                "completed": 0,
+                "total": 0,
+                "percent": 0.0,
+                "error": None,
+            }
+            self._pull_jobs[clean_name] = job
+
+        def _worker() -> None:
+            try:
+                for event in self.ollama.stream_pull_model(clean_name):
+                    status_text = str(event.get("status", "pulling..."))
+                    completed = int(event.get("completed") or 0)
+                    total = int(event.get("total") or 0)
+                    with self._pull_lock:
+                        cur = self._pull_jobs.get(clean_name)
+                        if not cur:
+                            continue
+                        cur["status"] = status_text
+                        if total > 0:
+                            cur["completed"] = completed
+                            cur["total"] = total
+                            cur["percent"] = round(min(100.0, (completed / total) * 100.0), 1)
+                with self._pull_lock:
+                    cur = self._pull_jobs.get(clean_name)
+                    if cur:
+                        cur["state"] = "done"
+                        cur["status"] = "ready"
+                        cur["percent"] = 100.0
+                        cur["error"] = None
+            except Exception as exc:
+                with self._pull_lock:
+                    cur = self._pull_jobs.get(clean_name)
+                    if cur:
+                        cur["state"] = "error"
+                        cur["status"] = "failed"
+                        cur["error"] = str(exc)
+
+        thread = threading.Thread(target=_worker, name=f"ollama-pull-{clean_name}", daemon=True)
+        thread.start()
+        return dict(job)
+
+    def get_pull_jobs(self) -> list[dict]:
+        with self._pull_lock:
+            return [dict(job) for job in self._pull_jobs.values()]
+
+    def delete_model(self, model_name: str) -> None:
+        clean_name = self._validate_model_name(model_name)
+        self.ollama.delete_model(clean_name)
+        with self._pull_lock:
+            self._pull_jobs.pop(clean_name, None)
 
     # ---------- Documents ----------
 

@@ -51,6 +51,15 @@ class FakeOllamaClient:
     def pull_model(self, model_name: str) -> dict:
         return {"status": "success", "model": model_name}
 
+    def stream_pull_model(self, model_name: str):
+        yield {"status": "pulling manifest"}
+        yield {"status": "downloading", "completed": 500, "total": 1000}
+        yield {"status": "downloading", "completed": 1000, "total": 1000}
+        yield {"status": "success"}
+
+    def delete_model(self, model_name: str) -> None:
+        return None
+
     def generate(self, prompt: str, model_name: str) -> str:
         self.calls.append((model_name, prompt))
         if "[Source 1:" in prompt:
@@ -398,6 +407,36 @@ def test_rag_app_prompt_and_citation_validation():
         validate_citations("Bad [Source 2].", hits, strict=True)
     with pytest.raises(OllamaError, match="incorrect document or page"):
         validate_citations("Wrong [Source 1: other.pdf, page 9].", hits, strict=True)
+
+
+def test_background_model_pull_status_and_delete(client: TestClient):
+    import time
+
+    # Reject invalid model tag
+    bad = client.post("/api/models/pull", json={"model": "bad model; rm -rf /"})
+    assert bad.status_code == 400
+
+    # Start background pull returns 202 immediately
+    start = client.post("/api/models/pull", json={"model": "gemma3:1b"})
+    assert start.status_code == 202
+    assert start.json()["model"] == "gemma3:1b"
+
+    # Poll until background worker finishes
+    final_job = None
+    for _ in range(20):
+        jobs = client.get("/api/models/pull/status").json()
+        match = next((j for j in jobs if j["model"] == "gemma3:1b"), None)
+        if match and match["state"] == "done":
+            final_job = match
+            break
+        time.sleep(0.05)
+    assert final_job is not None
+    assert final_job["percent"] == 100.0
+
+    # Delete model succeeds and rejects invalid names
+    assert client.delete("/api/models/gemma3:1b").status_code == 204
+    assert client.delete("/api/models/bad%20name").status_code == 400
+
 
 
 

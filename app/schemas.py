@@ -125,6 +125,16 @@ class PullModelRequest(BaseModel):
     model: str = Field(..., min_length=1, max_length=120)
 
 
+class ModelPullJobResponse(BaseModel):
+    model: str
+    state: Literal["pulling", "done", "error"]
+    status: str = ""
+    completed: int = 0
+    total: int = 0
+    percent: float = 0.0
+    error: str | None = None
+
+
 class HealthResponse(BaseModel):
     status: Literal["ok"]
     ollama_reachable: bool
