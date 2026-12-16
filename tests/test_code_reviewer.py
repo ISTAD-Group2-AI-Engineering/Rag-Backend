@@ -536,4 +536,68 @@ def test_github_fetch_and_pdf_report_endpoint(setup_app, monkeypatch):
     assert client.get("/api/agent/reviews/99999/report.pdf").status_code == 404
 
 
+def test_fixed_code_extraction_handles_placeholders_unclosed_fences_and_fallback(setup_app):
+    from app.core.code_reviewer_agent import parse_review_output
+
+    # 1. Placeholder patched_code in JSON falls back to the real Markdown code block
+    placeholder_reply = """## Issues Found
+- Line 1: Hardcoded key.
+
+## Fixed Code
+```python
+import os
+API_KEY = os.environ["API_KEY"]
+```
+
+```json
+{
+  "verdict": "request_changes",
+  "overall_score": 50,
+  "summary": "Found hardcoded API key.",
+  "findings": [{"file": "app.py", "line": 1, "severity": "high", "category": "security", "title": "Hardcoded key", "description": "Secret in code", "suggestion": "Use env var"}],
+  "patched_code": "Complete fixed code here (required whenever any issue is found)"
+}
+```"""
+    _, _, _, _, patch1, f1 = parse_review_output(placeholder_reply, hits=[], static_signals=[], default_file="app.py")
+    assert 'os.environ["API_KEY"]' in patch1
+    assert len(f1) == 1
+
+    # 2. Unclosed trailing code block is still extracted cleanly
+    unclosed_reply = """## Issues Found
+- Line 2: SQL injection.
+
+## Fixed Code
+```python
+def safe_query(conn, user):
+    return conn.execute("SELECT * FROM users WHERE name = ?", (user,)).fetchall()
+"""
+    _, _, _, _, patch2, _ = parse_review_output(unclosed_reply, hits=[], static_signals=[], default_file="app.py")
+    assert "SELECT * FROM users WHERE name = ?" in patch2
+
+    # 3. Fallback fix pass runs when primary output has findings but no code block
+    client, ollama, _anthropic = setup_app
+    calls = {"n": 0}
+
+    def two_stage_generate(prompt: str, model_name: str, **_kw) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "## Issues Found\n- Line 1: Hardcoded API key.\n- Line 4: SQL injection."
+        return '```python\nimport os\nAPI_KEY = os.getenv("API_KEY")\n```'
+
+    ollama.generate = two_stage_generate
+    res = client.post(
+        "/api/agent/review",
+        json={
+            "code": 'API_KEY = "sk-1234567890abcdef"\nquery = "SELECT * FROM u WHERE a = " + x\n',
+            "filename": "auth.py",
+        },
+    )
+    assert res.status_code == 201
+    data = res.json()
+    assert len(data["findings"]) >= 1
+    assert 'os.getenv("API_KEY")' in data["patched_code"]
+    assert calls["n"] == 2
+
+
+
 

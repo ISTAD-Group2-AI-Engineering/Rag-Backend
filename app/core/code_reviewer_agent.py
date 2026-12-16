@@ -701,6 +701,52 @@ def build_review_prompts(
 
 JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+UNCLOSED_CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n([\s\S]+)$")
+
+PLACEHOLDER_PATCH_SNIPPETS = (
+    "complete fixed code here",
+    "fixed code here",
+    "<កូដពេញលេញ",
+    "your fixed code",
+)
+
+
+def _is_placeholder_patch(value: str) -> bool:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return True
+    lower = cleaned.lower()
+    if any(p in lower for p in PLACEHOLDER_PATCH_SNIPPETS) and len(cleaned) < 160:
+        return True
+    if cleaned in ("...", "N/A", "none", "null"):
+        return True
+    return False
+
+
+def _extract_code_block(markdown_body: str) -> str:
+    """Extract the last non-JSON fenced code block, including an unclosed trailing code block."""
+    body = (markdown_body or "").strip()
+    if not body:
+        return ""
+    # Strip trailing ```json block if present before scanning code blocks
+    json_idx = body.lower().rfind("```json")
+    scan_text = body[:json_idx].strip() if json_idx != -1 else body
+
+    code_blocks = [
+        m.group(2).strip()
+        for m in CODE_FENCE_RE.finditer(scan_text)
+        if (m.group(1) or "").lower() != "json" and m.group(2).strip()
+    ]
+    if code_blocks:
+        return code_blocks[-1]
+
+    # Handle truncated/unclosed trailing code fence (e.g., smaller models hitting token limit)
+    unclosed = UNCLOSED_CODE_FENCE_RE.search(scan_text)
+    if unclosed and (unclosed.group(1) or "").lower() != "json":
+        candidate = unclosed.group(2).strip()
+        if candidate and not _is_placeholder_patch(candidate):
+            return candidate
+    return ""
 
 
 def _normalize_finding(raw: dict, default_file: str) -> dict | None:
@@ -824,15 +870,10 @@ def parse_review_output(
         first_para = next((p.strip() for p in markdown_body.split("\n\n") if p.strip() and not p.strip().startswith("#")), "")
         summary = first_para[:400] or f"Completed code review with {len(findings)} finding(s)."
 
-    patched_code = str((parsed_json or {}).get("patched_code") or "").strip()
+    raw_patch = str((parsed_json or {}).get("patched_code") or "").strip()
+    patched_code = "" if _is_placeholder_patch(raw_patch) else raw_patch
     if not patched_code:
-        code_blocks = [
-            m.group(2).strip()
-            for m in CODE_FENCE_RE.finditer(markdown_body)
-            if m.group(1).lower() != "json" and m.group(2).strip()
-        ]
-        if code_blocks:
-            patched_code = code_blocks[-1]
+        patched_code = _extract_code_block(markdown_body)
 
     if not markdown_body:
         markdown_body = summary
@@ -1045,7 +1086,14 @@ class CodeReviewerAgent:
             trace=trace,
         )
 
-    def _call_llm(self, provider: str, model_name: str, system_prompt: str, user_prompt: str) -> str:
+    def _call_llm(
+        self,
+        provider: str,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        num_predict: int = 1536,
+    ) -> str:
         if provider == "anthropic":
             return self.anthropic.generate(
                 prompt=user_prompt,
@@ -1054,11 +1102,18 @@ class CodeReviewerAgent:
             )
         combined = f"{system_prompt}\n\n---\n\n{user_prompt}"
         try:
-            return self.ollama.generate(combined, model_name=model_name, num_predict=1024)
+            return self.ollama.generate(combined, model_name=model_name, num_predict=num_predict)
         except TypeError:
             return self.ollama.generate(combined, model_name=model_name)
 
-    def _stream_llm(self, provider: str, model_name: str, system_prompt: str, user_prompt: str) -> Iterator[str]:
+    def _stream_llm(
+        self,
+        provider: str,
+        model_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        num_predict: int = 1536,
+    ) -> Iterator[str]:
         if provider == "anthropic":
             return self.anthropic.stream_generate(
                 prompt=user_prompt,
@@ -1067,9 +1122,51 @@ class CodeReviewerAgent:
             )
         combined = f"{system_prompt}\n\n---\n\n{user_prompt}"
         try:
-            return self.ollama.stream_generate(combined, model_name=model_name, num_predict=1024)
+            return self.ollama.stream_generate(combined, model_name=model_name, num_predict=num_predict)
         except TypeError:
             return self.ollama.stream_generate(combined, model_name=model_name)
+
+    def generate_fixed_code_fallback(
+        self,
+        prepared: PreparedReview,
+        findings: list[dict],
+        *,
+        provider: str,
+        model_name: str,
+    ) -> str:
+        """Guarantee a concrete Fixed Code snippet when errors are found but the primary pass omitted code."""
+        if not prepared.files or not findings:
+            return ""
+        primary = prepared.files[0]
+        issue_lines = "\n".join(
+            f"- Line {f.get('line') or '?'}: {f.get('title')} — {f.get('suggestion') or f.get('description')}"
+            for f in findings[:8]
+        )
+        sys_p = (
+            "You are a senior software engineer. Return ONLY ONE fenced code block containing the complete, "
+            "working, fixed version of the code that resolves every listed issue. Do not add prose."
+        )
+        usr_p = (
+            f"FILE: {primary.filename} ({primary.language})\n"
+            f"ISSUES TO FIX:\n{issue_lines}\n\n"
+            f"ORIGINAL CODE:\n```{primary.language}\n{primary.content[:12000]}\n```\n\n"
+            f"Return ONLY the fixed code inside ```{primary.language} ... ```:"
+        )
+        try:
+            reply = self._call_llm(
+                provider=provider,
+                model_name=model_name,
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                num_predict=1024,
+            )
+        except Exception:
+            return ""
+        extracted = _extract_code_block(reply)
+        if extracted:
+            return extracted
+        stripped = (reply or "").strip()
+        return "" if _is_placeholder_patch(stripped) else stripped
 
     def run_review(
         self,
@@ -1105,6 +1202,13 @@ class CodeReviewerAgent:
             static_signals=prepared.static_signals,
             default_file=default_file,
         )
+        if not patched_code and findings:
+            patched_code = self.generate_fixed_code_fallback(
+                prepared,
+                findings,
+                provider=resolved_provider,
+                model_name=resolved_model,
+            )
         trace.append(
             AgentStep(
                 step="synthesis",

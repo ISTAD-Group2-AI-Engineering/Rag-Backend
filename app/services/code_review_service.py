@@ -363,6 +363,13 @@ class CodeReviewService:
                 static_signals=prepared.static_signals,
                 default_file=default_file,
             )
+            if not patched_code and findings:
+                patched_code = self.agent.generate_fixed_code_fallback(
+                    prepared,
+                    findings,
+                    provider=resolved_provider,
+                    model_name=resolved_model,
+                )
             synth_step = AgentStep(
                 step="synthesis",
                 status="completed",
