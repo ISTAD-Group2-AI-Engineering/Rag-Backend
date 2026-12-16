@@ -100,6 +100,7 @@ class Settings:
     code_review_max_bytes: int = _env_int("CODE_REVIEW_MAX_BYTES", 512_000)
     code_chunk_lines: int = _env_int("CODE_CHUNK_LINES", 45)
     code_chunk_overlap_lines: int = _env_int("CODE_CHUNK_OVERLAP_LINES", 8)
+    github_token: str = os.getenv("GITHUB_TOKEN", "").strip()
 
     # Embeddings (multilingual-e5-small supports Khmer + English natively)
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
