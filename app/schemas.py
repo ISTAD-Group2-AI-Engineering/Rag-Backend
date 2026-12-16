@@ -230,3 +230,27 @@ class AgentCapabilitiesResponse(BaseModel):
     supported_focus: list[str]
     supported_strictness: list[str]
     supported_inputs: list[str]
+
+
+class GitHubFetchRequest(BaseModel):
+    url: str = Field(..., min_length=5, max_length=500)
+    branch: str | None = Field(default=None, max_length=120)
+    subpath: str | None = Field(default=None, max_length=300)
+    max_files: int = Field(default=15, ge=1, le=25)
+
+
+class GitHubFetchedFileItem(BaseModel):
+    filename: str
+    content: str
+    language: str
+    line_count: int
+    size_bytes: int
+
+
+class GitHubFetchResponse(BaseModel):
+    repo: str
+    branch: str
+    subpath: str = ""
+    total_matched: int
+    skipped_count: int = 0
+    files: list[GitHubFetchedFileItem] = Field(default_factory=list)

@@ -13,8 +13,10 @@ from app.config import SETTINGS
 from app.core.claude_client import AnthropicError
 from app.core.code_loader import CodeExtractionError, decode_code_bytes, is_supported_code_filename
 from app.core.code_reviewer_agent import CodeFileInput
+from app.core.github_loader import GitHubFetchError, fetch_github_code
 from app.core.llm import OllamaError
 from app.core.pdf_loader import PDFExtractionError
+from app.core.report_pdf import build_code_review_pdf
 from app.schemas import (
     AgentCapabilitiesResponse,
     BatchUploadResponse,
@@ -28,6 +30,8 @@ from app.schemas import (
     DocumentContentResponse,
     DocumentResponse,
     FeedbackRequest,
+    GitHubFetchRequest,
+    GitHubFetchResponse,
     HealthResponse,
     MessageResponse,
     ModelPullJobResponse,
@@ -100,6 +104,10 @@ def create_app(service: RAGService | None = None) -> FastAPI:
     @app.exception_handler(CodeExtractionError)
     async def code_error_handler(_request: Request, exc: CodeExtractionError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
+
+    @app.exception_handler(GitHubFetchError)
+    async def github_error_handler(_request: Request, exc: GitHubFetchError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
 
     # ---------- Health & Models ----------
 
@@ -675,6 +683,49 @@ def create_app(service: RAGService | None = None) -> FastAPI:
         deleted = svc.code_reviewer.delete_review(review_id)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Code review not found.")
+
+    @app.post(
+        "/api/agent/github/fetch",
+        response_model=GitHubFetchResponse,
+        tags=["Code Reviewer Agent"],
+    )
+    async def fetch_github_repository(
+        payload: GitHubFetchRequest,
+        svc: RAGService = Depends(get_service),
+    ):
+        return await asyncio.to_thread(
+            fetch_github_code,
+            payload.url,
+            branch_override=payload.branch,
+            subpath_override=payload.subpath,
+            max_files=payload.max_files,
+            token=svc.settings.github_token,
+        )
+
+    @app.get(
+        "/api/agent/reviews/{review_id}/report.pdf",
+        tags=["Code Reviewer Agent"],
+    )
+    async def download_code_review_pdf(
+        review_id: int,
+        svc: RAGService = Depends(get_service),
+    ):
+        review = svc.code_reviewer.get_review(review_id)
+        if review is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Code review not found.")
+        pdf_bytes = await asyncio.to_thread(build_code_review_pdf, review)
+        safe_slug = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_"
+            for ch in str(review.get("title") or f"review_{review_id}")
+        ).strip("_")[:60] or f"review_{review_id}"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="code-review-{review_id}-{safe_slug}.pdf"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     return app
 

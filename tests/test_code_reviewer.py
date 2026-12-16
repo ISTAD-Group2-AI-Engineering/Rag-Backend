@@ -444,3 +444,96 @@ def test_khmer_code_review_prompts_and_static_signals():
     assert "រកឃើញ" in chat_prompt
 
 
+def test_github_url_parser_and_ssrf_guard():
+    import pytest
+    from app.core.github_loader import GitHubFetchError, parse_github_url
+
+    p1 = parse_github_url("https://github.com/ISTAD-Group2-AI-Engineering/Rag-Backend.git")
+    assert p1.owner == "ISTAD-Group2-AI-Engineering"
+    assert p1.repo == "Rag-Backend"
+    assert p1.kind == "repo"
+
+    p2 = parse_github_url("https://github.com/org/repo/tree/main/src/api")
+    assert p2.kind == "tree"
+    assert p2.branch == "main"
+    assert p2.path == "src/api"
+
+    p3 = parse_github_url("https://github.com/org/repo/blob/dev/app/main.py")
+    assert p3.kind == "blob"
+    assert p3.branch == "dev"
+    assert p3.path == "app/main.py"
+
+    for bad_url in [
+        "http://127.0.0.1:8000/secret",
+        "https://evil.example.com/owner/repo",
+        "https://github.com/only-owner",
+    ]:
+        with pytest.raises(GitHubFetchError):
+            parse_github_url(bad_url)
+
+
+def test_github_fetch_and_pdf_report_endpoint(setup_app, monkeypatch):
+    import pymupdf
+
+    client, _ollama, _anthropic = setup_app
+
+    # Reject non-GitHub URL
+    bad = client.post("/api/agent/github/fetch", json={"url": "https://localhost:8000/a/b"})
+    assert bad.status_code == 400
+
+    # Mock GitHub fetch for deterministic offline test
+    def fake_fetch(url, **_kwargs):
+        return {
+            "repo": "ISTAD-Group2-AI-Engineering/demo",
+            "branch": "main",
+            "subpath": "src",
+            "total_matched": 1,
+            "skipped_count": 0,
+            "files": [
+                {
+                    "filename": "src/auth.py",
+                    "content": "def login(u, p):\n    return p == '1234'\n",
+                    "language": "python",
+                    "line_count": 2,
+                    "size_bytes": 41,
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.main.fetch_github_code", fake_fetch)
+    gh_res = client.post(
+        "/api/agent/github/fetch",
+        json={"url": "https://github.com/ISTAD-Group2-AI-Engineering/demo/tree/main/src"},
+    )
+    assert gh_res.status_code == 200
+    gh_data = gh_res.json()
+    assert gh_data["repo"] == "ISTAD-Group2-AI-Engineering/demo"
+    assert len(gh_data["files"]) == 1
+    assert gh_data["files"][0]["filename"] == "src/auth.py"
+
+    # Run a review and export it as a PDF report
+    rev_res = client.post(
+        "/api/agent/review",
+        json={"files": [{"filename": "src/auth.py", "content": gh_data["files"][0]["content"]}]},
+    )
+    assert rev_res.status_code == 201
+    review_id = rev_res.json()["id"]
+
+    pdf_res = client.get(f"/api/agent/reviews/{review_id}/report.pdf")
+    assert pdf_res.status_code == 200
+    assert pdf_res.headers["content-type"].startswith("application/pdf")
+    assert pdf_res.content[:5] == b"%PDF-"
+
+    pdf_doc = pymupdf.open(stream=pdf_res.content, filetype="pdf")
+    assert len(pdf_doc) >= 1
+    full_text = "\n".join(page.get_text("text") for page in pdf_doc)
+    pdf_doc.close()
+    assert "Studio Reviewer" in full_text
+    assert "42 / 100" in full_text
+    assert "SQL injection" in full_text
+
+    # Missing review returns 404
+    assert client.get("/api/agent/reviews/99999/report.pdf").status_code == 404
+
+
+
