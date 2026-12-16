@@ -1,3 +1,5 @@
+name: rag
+
 services:
   ollama:
     image: ollama/ollama:latest
