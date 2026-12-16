@@ -11,6 +11,13 @@ from pathlib import Path
 
 from app.config import SETTINGS, Settings
 from app.core.chunking import build_chunks
+from app.core.claude_client import AnthropicClient
+from app.core.code_loader import (
+    CodeExtractionError,
+    build_code_chunks,
+    decode_code_bytes,
+    sanitize_code_filename,
+)
 from app.core.llm import OllamaClient, OllamaError, validate_citations
 from app.core.models import Hit
 from app.core.pdf_loader import (
@@ -23,6 +30,7 @@ from app.core.qdrant_store import QdrantVectorStore
 from app.core.rag import answer_question, stream_answer_question
 from app.core.retrieval import Embedder, VectorIndex
 from app.db import RAGDatabase
+from app.services.code_review_service import CodeReviewService
 
 SAFE_FILENAME_RE = re.compile(r"[^\w\-. \u1780-\u17FF]+", re.UNICODE)
 VALID_MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$")
@@ -85,6 +93,7 @@ class RAGService:
         db: RAGDatabase | None = None,
         ollama: OllamaClient | None = None,
         embedder: Embedder | None = None,
+        anthropic: AnthropicClient | None = None,
     ):
         self.settings = settings
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +103,13 @@ class RAGService:
         self.db = db or RAGDatabase(self.settings.db_path)
         self.ollama = ollama or OllamaClient(
             base_url=self.settings.ollama_base_url,
+            timeout=self.settings.request_timeout,
+        )
+        self.anthropic = anthropic or AnthropicClient(
+            api_key=self.settings.anthropic_api_key,
+            base_url=self.settings.anthropic_base_url,
+            anthropic_version=self.settings.anthropic_version,
+            default_model=self.settings.claude_default_model,
             timeout=self.settings.request_timeout,
         )
         self._lock = threading.RLock()
@@ -111,6 +127,8 @@ class RAGService:
         else:
             self.vector_db_kind = "local"
             self.index = VectorIndex.load(self.settings.index_dir)
+
+        self.code_reviewer = CodeReviewService(rag_service=self, anthropic=self.anthropic)
 
     def get_embedder(self) -> Embedder:
         if self._embedder is not None:
@@ -328,8 +346,65 @@ class RAGService:
         updated = self.db.get_document(doc_id) or doc_record
         return {**updated, "already_indexed": False}
 
-    def list_documents(self) -> list[dict]:
-        return [{**d, "already_indexed": False} for d in self.db.list_documents()]
+    def ingest_code_file(self, filename: str, code_bytes: bytes, folder_name: str = "") -> dict:
+        """Index a source code file into the shared RAG vector store for cross-file code reviews."""
+        code_text = decode_code_bytes(code_bytes, max_bytes=self.settings.code_review_max_bytes)
+        safe_name = sanitize_code_filename(filename)
+        safe_folder = sanitize_folder_name(folder_name)
+        content_hash = hashlib.sha256(code_bytes).hexdigest()
+
+        existing = self.db.get_document_by_hash(content_hash)
+        if existing:
+            return {**existing, "already_indexed": True}
+
+        source_label = f"{safe_folder}/{safe_name}" if safe_folder else safe_name
+        line_count = len(code_text.splitlines())
+
+        doc_record = self.db.create_document(
+            filename=safe_name,
+            folder_name=safe_folder,
+            doc_type="code",
+            content_hash=content_hash,
+            size_bytes=len(code_bytes),
+            page_count=line_count,
+            chunk_count=0,
+        )
+        doc_id = doc_record["id"]
+        chunks = build_code_chunks(
+            source_label=source_label,
+            code_text=code_text,
+            doc_id=doc_id,
+            max_lines=self.settings.code_chunk_lines,
+            overlap_lines=self.settings.code_chunk_overlap_lines,
+        )
+        if not chunks:
+            self.db.delete_document(doc_id)
+            raise CodeExtractionError("Could not build searchable code chunks from this file.")
+
+        try:
+            embedder = self.get_embedder()
+            with self._lock:
+                self.index.add_chunks(chunks, embedder)
+                self.index.save(self.settings.index_dir)
+            stored_path = self.settings.uploads_dir / f"{doc_id}_{safe_name}"
+            stored_path.write_bytes(code_bytes)
+            with self.db._connect() as conn:
+                conn.execute(
+                    "UPDATE documents SET chunk_count = ? WHERE id = ?",
+                    (len(chunks), doc_id),
+                )
+        except Exception:
+            stored_path = self.settings.uploads_dir / f"{doc_id}_{safe_name}"
+            if stored_path.exists():
+                stored_path.unlink(missing_ok=True)
+            self.db.delete_document(doc_id)
+            raise
+
+        updated = self.db.get_document(doc_id) or doc_record
+        return {**updated, "already_indexed": False}
+
+    def list_documents(self, doc_type: str | None = None) -> list[dict]:
+        return [{**d, "already_indexed": False} for d in self.db.list_documents(doc_type=doc_type)]
 
     def _resolve_stored_pdf(self, doc: dict) -> Path | None:
         uploads_root = self.settings.uploads_dir.resolve()
@@ -345,12 +420,19 @@ class RAGService:
 
         pages_out: list[dict] = []
         slide_mode = False
-        stored_pdf = self._resolve_stored_pdf(doc)
+        stored_file = self._resolve_stored_pdf(doc)
+        is_code = (doc.get("doc_type") or "pdf") == "code"
 
-        # Primary source: original stored PDF on disk (exact full page/slide text)
-        if stored_pdf is not None:
+        if is_code and stored_file is not None:
             try:
-                pdf_bytes = stored_pdf.read_bytes()
+                text = decode_code_bytes(stored_file.read_bytes(), max_bytes=self.settings.code_review_max_bytes)
+                pages_out = [{"page": 1, "text": text}]
+            except CodeExtractionError:
+                pages_out = []
+        # Primary source for PDFs: original stored PDF on disk (exact full page/slide text)
+        elif stored_file is not None:
+            try:
+                pdf_bytes = stored_file.read_bytes()
                 slide_mode = is_slide_pdf(pdf_bytes)
                 extracted = extract_pages(doc["filename"], pdf_bytes, enable_ocr=False)
                 pages_out = [{"page": p.page, "text": p.text} for p in extracted]
@@ -358,19 +440,20 @@ class RAGService:
                 pages_out = []
 
         # Merge fallback chunks from Qdrant/VectorIndex for any OCR-only slides missing direct text
-        chunks = self.index.get_document_chunks(doc_id)
-        if chunks:
-            by_page: dict[int, list[str]] = {}
-            for chunk in chunks:
-                by_page.setdefault(chunk.page, []).append(chunk.text)
-            existing_pages = {p["page"]: p["text"] for p in pages_out}
-            for page_num, texts in sorted(by_page.items()):
-                if page_num not in existing_pages or not existing_pages[page_num].strip():
-                    existing_pages[page_num] = "\n\n".join(texts)
-            pages_out = [
-                {"page": page_num, "text": text}
-                for page_num, text in sorted(existing_pages.items())
-            ]
+        if not is_code or not pages_out:
+            chunks = self.index.get_document_chunks(doc_id)
+            if chunks:
+                by_page: dict[int, list[str]] = {}
+                for chunk in chunks:
+                    by_page.setdefault(chunk.page, []).append(chunk.text)
+                existing_pages = {p["page"]: p["text"] for p in pages_out}
+                for page_num, texts in sorted(by_page.items()):
+                    if page_num not in existing_pages or not existing_pages[page_num].strip():
+                        existing_pages[page_num] = "\n\n".join(texts)
+                pages_out = [
+                    {"page": page_num, "text": text}
+                    for page_num, text in sorted(existing_pages.items())
+                ]
 
         return {
             "id": doc["id"],
@@ -379,7 +462,7 @@ class RAGService:
             "page_count": doc["page_count"],
             "chunk_count": doc["chunk_count"],
             "is_slide": slide_mode,
-            "has_pdf_file": stored_pdf is not None,
+            "has_pdf_file": (stored_file is not None) and (not is_code),
             "pages": pages_out,
         }
 

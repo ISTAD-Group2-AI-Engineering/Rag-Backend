@@ -39,7 +39,7 @@ class ConversationResponse(BaseModel):
 
 class ConversationCreateRequest(BaseModel):
     title: str = Field(default="New Chat", min_length=1, max_length=80)
-    mode: Literal["auto", "rag", "general"] = "auto"
+    mode: Literal["auto", "rag", "general", "code_review"] = "auto"
 
 
 class ConversationRenameRequest(BaseModel):
@@ -50,6 +50,7 @@ class DocumentResponse(BaseModel):
     id: int
     filename: str
     folder_name: str = ""
+    doc_type: str = "pdf"
     content_hash: str
     size_bytes: int
     page_count: int
@@ -86,9 +87,9 @@ class DocumentContentResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     conversation_id: int | None = None
-    message: str = Field(..., min_length=1, max_length=8000)
+    message: str = Field(..., min_length=1, max_length=16000)
     model: str | None = Field(default=None, min_length=1, max_length=120)
-    mode: Literal["auto", "rag", "general"] = "auto"
+    mode: Literal["auto", "rag", "general", "code_review"] = "auto"
     top_k: int = Field(default=4, ge=1, le=10)
     min_score: float = Field(default=0.76, ge=0.0, le=1.0)
     language: Literal["en", "km"] = "en"
@@ -146,3 +147,86 @@ class HealthResponse(BaseModel):
     qdrant_reachable: bool | None = None
     document_count: int
     chunk_count: int
+
+
+# ---------- Code Reviewer Agent Schemas ----------
+
+
+class CodeFileItem(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=1, max_length=200_000)
+    language: str | None = Field(default=None, max_length=40)
+
+
+class CodeReviewRequest(BaseModel):
+    code: str | None = Field(default=None, max_length=200_000)
+    filename: str | None = Field(default=None, max_length=200)
+    code_language: str | None = Field(default=None, max_length=40)
+    files: list[CodeFileItem] | None = Field(default=None, max_length=15)
+    diff: str | None = Field(default=None, max_length=250_000)
+    title: str | None = Field(default=None, max_length=120)
+    focus: list[str] = Field(
+        default_factory=lambda: ["bugs", "security", "performance", "guidelines"]
+    )
+    strictness: Literal["lenient", "balanced", "strict"] = "balanced"
+    instructions: str = Field(default="", max_length=2000)
+    language: Literal["en", "km"] = "en"
+    provider: Literal["auto", "ollama", "anthropic"] = "auto"
+    model: str | None = Field(default=None, min_length=1, max_length=120)
+    include_rag: bool = True
+    include_static_analysis: bool = True
+    top_k: int = Field(default=5, ge=1, le=15)
+    min_score: float = Field(default=0.55, ge=0.0, le=1.0)
+    doc_ids: list[int] | None = None
+    conversation_id: int | None = None
+    save_to_conversation: bool = True
+
+
+class ReviewFindingItem(BaseModel):
+    file: str
+    line: int | None = None
+    severity: Literal["critical", "high", "medium", "low", "info"] = "medium"
+    category: str = "bug"
+    title: str
+    description: str
+    suggestion: str = ""
+    source_citation: str = ""
+
+
+class AgentStepItem(BaseModel):
+    step: str
+    status: str
+    summary: str
+    duration_ms: int = 0
+
+
+class CodeReviewResponse(BaseModel):
+    id: int
+    conversation_id: int | None = None
+    title: str
+    input_type: str
+    code_language: str
+    filenames: list[str] = Field(default_factory=list)
+    provider: str
+    model_used: str
+    verdict: str
+    overall_score: int
+    summary: str
+    review_markdown: str
+    patched_code: str = ""
+    findings: list[ReviewFindingItem] = Field(default_factory=list)
+    sources: list[SourceItem] = Field(default_factory=list)
+    trace: list[AgentStepItem] = Field(default_factory=list)
+    latency_ms: int = 0
+    created_at: str
+
+
+class AgentCapabilitiesResponse(BaseModel):
+    agent: str
+    default_provider: str
+    default_model: str
+    providers: dict
+    rag: dict
+    supported_focus: list[str]
+    supported_strictness: list[str]
+    supported_inputs: list[str]

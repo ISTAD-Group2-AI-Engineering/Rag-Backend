@@ -59,6 +59,7 @@ class RAGDatabase:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     filename TEXT NOT NULL,
                     folder_name TEXT NOT NULL DEFAULT '',
+                    doc_type TEXT NOT NULL DEFAULT 'pdf',
                     content_hash TEXT NOT NULL UNIQUE,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     page_count INTEGER NOT NULL,
@@ -66,11 +67,36 @@ class RAGDatabase:
                     indexed_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS code_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id INTEGER,
+                    title TEXT NOT NULL,
+                    input_type TEXT NOT NULL DEFAULT 'snippet',
+                    code_language TEXT NOT NULL DEFAULT 'text',
+                    filenames_json TEXT NOT NULL DEFAULT '[]',
+                    provider TEXT NOT NULL DEFAULT 'ollama',
+                    model_used TEXT NOT NULL DEFAULT '',
+                    verdict TEXT NOT NULL DEFAULT 'comment',
+                    overall_score INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    review_markdown TEXT NOT NULL DEFAULT '',
+                    patched_code TEXT NOT NULL DEFAULT '',
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    trace_json TEXT NOT NULL DEFAULT '[]',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation
                     ON messages(conversation_id, id);
+
+                CREATE INDEX IF NOT EXISTS idx_code_reviews_created
+                    ON code_reviews(created_at DESC, id DESC);
                 """
             )
-            # Safe migration for existing databases created before folder_name existed
+            # Safe migrations for existing databases
             cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(documents)").fetchall()
@@ -78,6 +104,10 @@ class RAGDatabase:
             if "folder_name" not in cols:
                 conn.execute(
                     "ALTER TABLE documents ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''"
+                )
+            if "doc_type" not in cols:
+                conn.execute(
+                    "ALTER TABLE documents ADD COLUMN doc_type TEXT NOT NULL DEFAULT 'pdf'"
                 )
 
     # ---------- Conversations ----------
@@ -267,22 +297,24 @@ class RAGDatabase:
         page_count: int,
         chunk_count: int,
         folder_name: str = "",
+        doc_type: str = "pdf",
     ) -> dict:
         now = _utc_now()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO documents
-                    (filename, folder_name, content_hash, size_bytes, page_count, chunk_count, indexed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (filename, folder_name, doc_type, content_hash, size_bytes, page_count, chunk_count, indexed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (filename, folder_name, content_hash, size_bytes, page_count, chunk_count, now),
+                (filename, folder_name, doc_type, content_hash, size_bytes, page_count, chunk_count, now),
             )
             doc_id = int(cur.lastrowid)
         return {
             "id": doc_id,
             "filename": filename,
             "folder_name": folder_name,
+            "doc_type": doc_type,
             "content_hash": content_hash,
             "size_bytes": size_bytes,
             "page_count": page_count,
@@ -290,15 +322,109 @@ class RAGDatabase:
             "indexed_at": now,
         }
 
-    def list_documents(self, limit: int = 100) -> list[dict]:
+    def list_documents(self, limit: int = 100, doc_type: str | None = None) -> list[dict]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM documents ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if doc_type:
+                rows = conn.execute(
+                    "SELECT * FROM documents WHERE doc_type = ? ORDER BY id DESC LIMIT ?",
+                    (doc_type, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM documents ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def delete_document(self, doc_id: int) -> bool:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            return cur.rowcount > 0
+
+    # ---------- Code Reviews ----------
+
+    @staticmethod
+    def _deserialize_review_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["filenames"] = RAGDatabase._deserialize_sources(d.pop("filenames_json", "[]"))
+        d["findings"] = RAGDatabase._deserialize_sources(d.pop("findings_json", "[]"))
+        d["sources"] = RAGDatabase._deserialize_sources(d.pop("sources_json", "[]"))
+        d["trace"] = RAGDatabase._deserialize_sources(d.pop("trace_json", "[]"))
+        return d
+
+    def create_code_review(
+        self,
+        *,
+        conversation_id: int | None,
+        title: str,
+        input_type: str,
+        code_language: str,
+        filenames: list[str],
+        provider: str,
+        model_used: str,
+        verdict: str,
+        overall_score: int,
+        summary: str,
+        review_markdown: str,
+        patched_code: str,
+        findings: list[dict],
+        sources: list[dict],
+        trace: list[dict],
+        latency_ms: int = 0,
+    ) -> dict:
+        now = _utc_now()
+        clean_title = (title or "Code Review").strip()[:120]
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO code_reviews (
+                    conversation_id, title, input_type, code_language, filenames_json,
+                    provider, model_used, verdict, overall_score, summary,
+                    review_markdown, patched_code, findings_json, sources_json,
+                    trace_json, latency_ms, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conversation_id,
+                    clean_title,
+                    input_type,
+                    code_language,
+                    json.dumps(filenames, ensure_ascii=False),
+                    provider,
+                    model_used,
+                    verdict,
+                    int(overall_score),
+                    summary,
+                    review_markdown,
+                    patched_code,
+                    json.dumps(findings, ensure_ascii=False),
+                    json.dumps(sources, ensure_ascii=False),
+                    json.dumps(trace, ensure_ascii=False),
+                    int(latency_ms),
+                    now,
+                ),
+            )
+            review_id = int(cur.lastrowid)
+        return self.get_code_review(review_id) or {}
+
+    def get_code_review(self, review_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM code_reviews WHERE id = ?",
+                (review_id,),
+            ).fetchone()
+            return self._deserialize_review_row(row) if row else None
+
+    def list_code_reviews(self, limit: int = 50) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM code_reviews ORDER BY created_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._deserialize_review_row(r) for r in rows]
+
+    def delete_code_review(self, review_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM code_reviews WHERE id = ?", (review_id,))
             return cur.rowcount > 0
