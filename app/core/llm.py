@@ -231,29 +231,59 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise OllamaError(f"Error deleting model '{model_name}' from Ollama.", status_code=502) from exc
 
-    def _payload(self, prompt: str, model_name: str, stream: bool) -> dict:
+    def _payload(
+        self,
+        prompt: str,
+        model_name: str,
+        stream: bool,
+        num_predict: int | None = None,
+    ) -> dict:
+        options: dict = {
+            "num_ctx": SETTINGS.num_ctx,
+            "temperature": SETTINGS.temperature,
+        }
+        if num_predict is not None:
+            options["num_predict"] = num_predict
         return {
             "model": model_name,
             "prompt": prompt,
             "stream": stream,
-            "options": {
-                "num_ctx": SETTINGS.num_ctx,
-                "temperature": SETTINGS.temperature,
-            },
+            "options": options,
         }
 
-    def generate(self, prompt: str, model_name: str | None = None) -> str:
+    @staticmethod
+    def _extract_error(resp: httpx.Response) -> str:
+        try:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("error"):
+                return str(body["error"])
+        except Exception:
+            pass
+        return (resp.text or "Unexpected error")[:240]
+
+    def generate(
+        self,
+        prompt: str,
+        model_name: str | None = None,
+        num_predict: int | None = None,
+    ) -> str:
         model = model_name or SETTINGS.default_llm
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(
                     f"{self.base_url}/api/generate",
-                    json=self._payload(prompt, model, stream=False),
+                    json=self._payload(prompt, model, stream=False, num_predict=num_predict),
                 )
                 if resp.status_code == 404:
                     raise OllamaError(
                         f"Model '{model}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model}`).",
                         status_code=404,
+                    )
+                if resp.status_code >= 400:
+                    detail = self._extract_error(resp)
+                    raise OllamaError(
+                        f"Ollama error (HTTP {resp.status_code}): {detail}",
+                        status_code=resp.status_code if 400 <= resp.status_code < 500 else 502,
                     )
                 resp.raise_for_status()
                 data = resp.json()
@@ -278,19 +308,31 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise OllamaError("Ollama returned an unexpected error.", status_code=502) from exc
 
-    def stream_generate(self, prompt: str, model_name: str | None = None) -> Iterator[str]:
+    def stream_generate(
+        self,
+        prompt: str,
+        model_name: str | None = None,
+        num_predict: int | None = None,
+    ) -> Iterator[str]:
         model = model_name or SETTINGS.default_llm
         try:
             with httpx.Client(timeout=self.timeout) as client:
                 with client.stream(
                     "POST",
                     f"{self.base_url}/api/generate",
-                    json=self._payload(prompt, model, stream=True),
+                    json=self._payload(prompt, model, stream=True, num_predict=num_predict),
                 ) as resp:
                     if resp.status_code == 404:
                         raise OllamaError(
                             f"Model '{model}' is not pulled in Ollama yet. Pull it first (e.g., `docker compose exec ollama ollama pull {model}`).",
                             status_code=404,
+                        )
+                    if resp.status_code >= 400:
+                        resp.read()
+                        detail = self._extract_error(resp)
+                        raise OllamaError(
+                            f"Ollama error (HTTP {resp.status_code}): {detail}",
+                            status_code=resp.status_code if 400 <= resp.status_code < 500 else 502,
                         )
                     resp.raise_for_status()
                     for line in resp.iter_lines():

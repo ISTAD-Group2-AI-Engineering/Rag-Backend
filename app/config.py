@@ -92,6 +92,15 @@ class Settings:
     temperature: float = _env_float("OLLAMA_TEMPERATURE", 0.2)
     request_timeout: int = _env_int("OLLAMA_TIMEOUT", 180)
 
+    # Optional Anthropic Claude API (for Claude-powered Code Reviewer Agent)
+    anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    anthropic_base_url: str = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
+    anthropic_version: str = os.getenv("ANTHROPIC_VERSION", "2023-06-01")
+    claude_default_model: str = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-20250514")
+    code_review_max_bytes: int = _env_int("CODE_REVIEW_MAX_BYTES", 512_000)
+    code_chunk_lines: int = _env_int("CODE_CHUNK_LINES", 45)
+    code_chunk_overlap_lines: int = _env_int("CODE_CHUNK_OVERLAP_LINES", 8)
+
     # Embeddings (multilingual-e5-small supports Khmer + English natively)
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small")
 

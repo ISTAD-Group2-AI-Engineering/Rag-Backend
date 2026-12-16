@@ -76,6 +76,77 @@ def prepare_generation(
     if mode == "general":
         return build_general_prompt(question, history), [], "general", None
 
+    if mode == "code_review":
+        from app.core.code_reviewer_agent import (
+            CLAUDE_REVIEW_SYSTEM_PROMPT,
+            CLAUDE_REVIEW_SYSTEM_PROMPT_KM,
+            CodeFileInput,
+            _format_rag_context,
+            _format_static_signals,
+            run_static_analysis,
+        )
+        from app.core.code_loader import detect_language
+
+        hits = []
+        if index is not None and embedder is not None and index.has_chunks():
+            query = build_search_query(question, previous_question)
+            hits = index.search(query, embedder, top_k, min(min_score, 0.55), doc_ids=doc_ids)
+
+        is_km = ui_language == "km" or _is_khmer_text(question)
+        effective_lang = "km" if is_km else "en"
+
+        # Extract fenced code blocks (with optional "**File: name**" header) so AST & regex static
+        # checks run cleanly on attached/pasted code snippets inside chat messages.
+        block_pattern = re.compile(
+            r"(?:\*\*File:\s*([^\n*]+)\*\*\s*\n)?```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```"
+        )
+        extracted_files: list[CodeFileInput] = []
+        for idx, match in enumerate(block_pattern.finditer(question), start=1):
+            fname = (match.group(1) or "").strip() or f"chat_snippet_{idx}"
+            fence_lang = (match.group(2) or "").strip().lower()
+            snippet = match.group(3)
+            if not snippet.strip():
+                continue
+            detected = fence_lang or detect_language(fname if "." in fname else None, snippet)
+            extracted_files.append(CodeFileInput(filename=fname, content=snippet, language=detected))
+
+        if not extracted_files:
+            lang = detect_language(None, question)
+            extracted_files = [CodeFileInput(filename="chat_snippet", content=question, language=lang)]
+
+        signals = run_static_analysis(extracted_files, ui_language=effective_lang)
+        history_lines = "\n".join(
+            f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+            for m in (history or [])[-6:]
+        )
+        history_block = f"\nCONVERSATION HISTORY:\n{history_lines}\n" if history_lines else ""
+
+        if is_km:
+            prompt = (
+                f"{CLAUDE_REVIEW_SYSTEM_PROMPT_KM}\n\n"
+                "ច្បាប់សម្រាប់សំណួរបន្ត៖ ប្រសិនបើអ្នកប្រើសួរសំណួរពន្យល់បន្តដោយមិនបានផ្ញើកូដថ្មីទេ "
+                "សូមឆ្លើយពន្យល់យ៉ាងច្បាស់ជាភាសាខ្មែរដោយមិនចាំបាច់បង្ខំដាក់ block ```json ទេ។\n\n---\n\n"
+                f"ភាសាចម្លើយ៖ ភាសាខ្មែរ ១០០% (កូដតែប៉ុណ្ណោះជាភាសាអង់គ្លេស)\n"
+                f"ប្រភព RAG៖\n{_format_rag_context(hits, set(), ui_language='km')}\n\n"
+                f"សញ្ញាវិភាគស្វ័យប្រវត្តិ៖\n{_format_static_signals(signals, ui_language='km')}\n"
+                f"{history_block}\n"
+                f"សំណើ / កូដរបស់អ្នកប្រើ៖\n{question}\n\n"
+                "សូមចាប់ផ្តើមឆ្លើយជាភាសាខ្មែរឥឡូវនេះ (រាល់ការពន្យល់ និងមតិយោបល់ជាភាសាខ្មែរ កូដជាភាសាអង់គ្លេស)៖\n"
+            )
+        else:
+            prompt = (
+                f"{CLAUDE_REVIEW_SYSTEM_PROMPT}\n\n"
+                "CHAT FOLLOW-UP RULE: If the user is asking a conceptual or follow-up question without "
+                "submitting new code to review, answer clearly and concisely in Markdown without forcing "
+                "a trailing ```json block.\n\n---\n\n"
+                f"OUTPUT LANGUAGE: English\n"
+                f"RAG CONTEXT:\n{_format_rag_context(hits, set())}\n\n"
+                f"STATIC SIGNALS:\n{_format_static_signals(signals)}\n"
+                f"{history_block}\n"
+                f"USER REQUEST / CODE:\n{question}\n"
+            )
+        return prompt, hits, "code_review", None
+
     hits: list[Hit] = []
     overview = False
     has_docs = index is not None and index.has_chunks()
