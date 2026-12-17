@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from app.config import SETTINGS, Settings
@@ -116,6 +117,7 @@ class RAGService:
         self._embedder_lock = threading.Lock()
         self._pull_lock = threading.Lock()
         self._pull_jobs: dict[str, dict] = {}
+        self._pull_controls: dict[str, dict] = {}
         self._embedder: Embedder | None = embedder
         if self.settings.qdrant_url:
             self.vector_db_kind = "qdrant"
@@ -216,6 +218,8 @@ class RAGService:
 
     def start_model_pull(self, model_name: str) -> dict:
         clean_name = self._validate_model_name(model_name)
+        cancel_event = threading.Event()
+        control: dict = {"cancel": cancel_event, "close": None}
 
         with self._pull_lock:
             existing = self._pull_jobs.get(clean_name)
@@ -232,14 +236,46 @@ class RAGService:
                 "error": None,
             }
             self._pull_jobs[clean_name] = job
+            self._pull_controls[clean_name] = control
+
+        def _register_closer(closer: Callable[[], None]) -> None:
+            should_close = False
+            with self._pull_lock:
+                if self._pull_controls.get(clean_name) is control:
+                    control["close"] = closer
+                    should_close = cancel_event.is_set()
+            if should_close:
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+        def _iter_pull_events() -> Iterator[dict]:
+            fn = self.ollama.stream_pull_model
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            kwargs: dict = {}
+            if "cancel_event" in params:
+                kwargs["cancel_event"] = cancel_event
+            if "register_closer" in params:
+                kwargs["register_closer"] = _register_closer
+            return fn(clean_name, **kwargs)
 
         def _worker() -> None:
             try:
-                for event in self.ollama.stream_pull_model(clean_name):
+                for event in _iter_pull_events():
+                    if cancel_event.is_set():
+                        break
                     status_text = str(event.get("status", "pulling..."))
                     completed = int(event.get("completed") or 0)
                     total = int(event.get("total") or 0)
                     with self._pull_lock:
+                        if self._pull_controls.get(clean_name) is not control:
+                            return
+                        if cancel_event.is_set():
+                            break
                         cur = self._pull_jobs.get(clean_name)
                         if not cur:
                             continue
@@ -249,23 +285,64 @@ class RAGService:
                             cur["total"] = total
                             cur["percent"] = round(min(100.0, (completed / total) * 100.0), 1)
                 with self._pull_lock:
+                    if self._pull_controls.get(clean_name) is not control:
+                        return
                     cur = self._pull_jobs.get(clean_name)
                     if cur:
-                        cur["state"] = "done"
-                        cur["status"] = "ready"
-                        cur["percent"] = 100.0
-                        cur["error"] = None
+                        if cancel_event.is_set():
+                            cur["state"] = "cancelled"
+                            cur["status"] = "cancelled"
+                            cur["error"] = None
+                        else:
+                            cur["state"] = "done"
+                            cur["status"] = "ready"
+                            cur["percent"] = 100.0
+                            cur["error"] = None
             except Exception as exc:
                 with self._pull_lock:
+                    if self._pull_controls.get(clean_name) is not control:
+                        return
                     cur = self._pull_jobs.get(clean_name)
                     if cur:
-                        cur["state"] = "error"
-                        cur["status"] = "failed"
-                        cur["error"] = str(exc)
+                        if cancel_event.is_set():
+                            cur["state"] = "cancelled"
+                            cur["status"] = "cancelled"
+                            cur["error"] = None
+                        else:
+                            cur["state"] = "error"
+                            cur["status"] = "failed"
+                            cur["error"] = str(exc)
+            finally:
+                with self._pull_lock:
+                    if self._pull_controls.get(clean_name) is control:
+                        self._pull_controls.pop(clean_name, None)
 
         thread = threading.Thread(target=_worker, name=f"ollama-pull-{clean_name}", daemon=True)
         thread.start()
         return dict(job)
+
+    def cancel_model_pull(self, model_name: str) -> dict | None:
+        clean_name = self._validate_model_name(model_name)
+        closer: Callable[[], None] | None = None
+        with self._pull_lock:
+            job = self._pull_jobs.get(clean_name)
+            if job is None:
+                return None
+            control = self._pull_controls.get(clean_name)
+            if control is not None:
+                control["cancel"].set()
+                closer = control.get("close")
+            if job["state"] == "pulling":
+                job["state"] = "cancelled"
+                job["status"] = "cancelled"
+                job["error"] = None
+            snapshot = dict(job)
+        if closer is not None:
+            try:
+                closer()
+            except Exception:
+                pass
+        return snapshot
 
     def get_pull_jobs(self) -> list[dict]:
         with self._pull_lock:
@@ -273,6 +350,7 @@ class RAGService:
 
     def delete_model(self, model_name: str) -> None:
         clean_name = self._validate_model_name(model_name)
+        self.cancel_model_pull(clean_name)
         self.ollama.delete_model(clean_name)
         with self._pull_lock:
             self._pull_jobs.pop(clean_name, None)

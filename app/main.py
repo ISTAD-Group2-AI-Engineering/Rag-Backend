@@ -139,6 +139,23 @@ def create_app(service: RAGService | None = None) -> FastAPI:
     def pull_model_status(svc: RAGService = Depends(get_service)):
         return svc.get_pull_jobs()
 
+    @app.post(
+        "/api/models/pull/cancel",
+        response_model=ModelPullJobResponse,
+        tags=["Models"],
+    )
+    def cancel_pull_model(payload: PullModelRequest, svc: RAGService = Depends(get_service)):
+        try:
+            job = svc.cancel_model_pull(payload.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if job is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No active download found for model '{payload.model}'.",
+            )
+        return job
+
     @app.delete(
         "/api/models/{model_name:path}",
         status_code=status.HTTP_204_NO_CONTENT,

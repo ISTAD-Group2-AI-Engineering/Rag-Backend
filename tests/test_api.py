@@ -438,6 +438,55 @@ def test_background_model_pull_status_and_delete(client: TestClient):
     assert client.delete("/api/models/bad%20name").status_code == 400
 
 
+def test_cancel_background_model_pull(tmp_path: Path):
+    import threading
+    import time
+
+    started_evt = threading.Event()
+    closed_evt = threading.Event()
+
+    class SlowPullOllama(FakeOllamaClient):
+        def stream_pull_model(self, model_name: str, cancel_event=None, register_closer=None):
+            if register_closer:
+                register_closer(closed_evt.set)
+            yield {"status": "downloading", "completed": 100, "total": 1000}
+            started_evt.set()
+            for _ in range(100):
+                if cancel_event and cancel_event.is_set():
+                    return
+                time.sleep(0.02)
+            yield {"status": "success", "completed": 1000, "total": 1000}
+
+    service = RAGService(
+        settings=Settings(data_dir=tmp_path),
+        ollama=SlowPullOllama(),
+        embedder=FakeEmbedder(),
+    )
+    local_client = TestClient(create_app(service=service))
+
+    # Cancelling a non-existent pull returns 404; invalid name returns 400
+    assert local_client.post("/api/models/pull/cancel", json={"model": "unknown:1b"}).status_code == 404
+    assert local_client.post("/api/models/pull/cancel", json={"model": "bad name!"}).status_code == 400
+
+    start = local_client.post("/api/models/pull", json={"model": "qwen2.5:3b"})
+    assert start.status_code == 202
+    assert started_evt.wait(timeout=2.0)
+
+    cancel_res = local_client.post("/api/models/pull/cancel", json={"model": "qwen2.5:3b"})
+    assert cancel_res.status_code == 200
+    body = cancel_res.json()
+    assert body["model"] == "qwen2.5:3b"
+    assert body["state"] == "cancelled"
+    assert closed_evt.wait(timeout=1.0)
+
+    # Ensure background thread settles as cancelled (never flips to done/error)
+    time.sleep(0.1)
+    jobs = local_client.get("/api/models/pull/status").json()
+    match = next((j for j in jobs if j["model"] == "qwen2.5:3b"), None)
+    assert match is not None
+    assert match["state"] == "cancelled"
+
+
 
 
 

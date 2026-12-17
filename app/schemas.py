@@ -128,7 +128,7 @@ class PullModelRequest(BaseModel):
 
 class ModelPullJobResponse(BaseModel):
     model: str
-    state: Literal["pulling", "done", "error"]
+    state: Literal["pulling", "done", "error", "cancelled"]
     status: str = ""
     completed: int = 0
     total: int = 0

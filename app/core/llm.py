@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 
 import httpx
 
@@ -169,11 +170,20 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise OllamaError(f"Error pulling model '{model_name}' from Ollama.", status_code=502) from exc
 
-    def stream_pull_model(self, model_name: str) -> Iterator[dict]:
-        """Stream live download progress objects from Ollama POST /api/pull."""
+    def stream_pull_model(
+        self,
+        model_name: str,
+        cancel_event: threading.Event | None = None,
+        register_closer: Callable[[Callable[[], None]], None] | None = None,
+    ) -> Iterator[dict]:
+        """Stream live download progress objects from Ollama POST /api/pull (supports cancellation)."""
         timeout = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
         try:
             with httpx.Client(timeout=timeout) as client:
+                if register_closer is not None:
+                    register_closer(client.close)
+                if cancel_event and cancel_event.is_set():
+                    return
                 with client.stream(
                     "POST",
                     f"{self.base_url}/api/pull",
@@ -185,6 +195,8 @@ class OllamaClient:
                             status_code=502,
                         )
                     for line in resp.iter_lines():
+                        if cancel_event and cancel_event.is_set():
+                            return
                         if not line:
                             continue
                         try:
@@ -196,13 +208,19 @@ class OllamaClient:
                                 raise OllamaError(str(event["error"]), status_code=502)
                             yield event
         except OllamaError:
+            if cancel_event and cancel_event.is_set():
+                return
             raise
         except httpx.ConnectError as exc:
+            if cancel_event and cancel_event.is_set():
+                return
             raise OllamaError(
                 "Could not connect to Ollama. Ensure the Ollama service is running.",
                 status_code=503,
             ) from exc
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            if cancel_event and cancel_event.is_set():
+                return
             raise OllamaError(f"Error pulling model '{model_name}' from Ollama.", status_code=502) from exc
 
     def delete_model(self, model_name: str) -> None:
