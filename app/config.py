@@ -89,6 +89,8 @@ class Settings:
     default_llm: str = os.getenv("DEFAULT_LLM", "qwen2.5:7b")
     model_options: tuple[ModelOption, ...] = CURATED_MODEL_OPTIONS
     num_ctx: int = _env_int("OLLAMA_NUM_CTX", 8192)
+    keep_alive: str = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+    chat_num_predict: int = _env_int("OLLAMA_CHAT_NUM_PREDICT", 768)
     temperature: float = _env_float("OLLAMA_TEMPERATURE", 0.2)
     request_timeout: int = _env_int("OLLAMA_TIMEOUT", 180)
 
@@ -118,7 +120,7 @@ class Settings:
     default_top_k: int = _env_int("DEFAULT_TOP_K", 4)
     default_min_score: float = _env_float("DEFAULT_MIN_SCORE", 0.76)
     short_question_words: int = _env_int("SHORT_QUESTION_WORDS", 8)
-    overview_max_chunks: int = _env_int("OVERVIEW_MAX_CHUNKS", 20)
+    overview_max_chunks: int = _env_int("OVERVIEW_MAX_CHUNKS", 10)
     default_mode: str = os.getenv("DEFAULT_MODE", "auto")
 
     # Persistence & upload constraints

@@ -256,16 +256,24 @@ class OllamaClient:
         stream: bool,
         num_predict: int | None = None,
     ) -> dict:
+        effective_predict = num_predict if num_predict is not None else SETTINGS.chat_num_predict
+        # Size KV cache dynamically (min 2048, multiples of 512, capped at SETTINGS.num_ctx)
+        # so short/medium prompts run much faster on CPU without allocating an 8K KV cache.
+        est_prompt_tokens = max(256, len(prompt) // 3)
+        needed_ctx = est_prompt_tokens + effective_predict + 512
+        rounded_ctx = ((needed_ctx + 511) // 512) * 512
+        dynamic_ctx = min(SETTINGS.num_ctx, max(2048, rounded_ctx))
+
         options: dict = {
-            "num_ctx": SETTINGS.num_ctx,
+            "num_ctx": dynamic_ctx,
+            "num_predict": effective_predict,
             "temperature": SETTINGS.temperature,
         }
-        if num_predict is not None:
-            options["num_predict"] = num_predict
         return {
             "model": model_name,
             "prompt": prompt,
             "stream": stream,
+            "keep_alive": SETTINGS.keep_alive,
             "options": options,
         }
 
