@@ -175,6 +175,10 @@ class CodeReviewRequest(BaseModel):
     model: str | None = Field(default=None, min_length=1, max_length=120)
     include_rag: bool = True
     include_static_analysis: bool = True
+    use_tool_calling: bool = True
+    max_iterations: int = Field(default=5, ge=1, le=10)
+    max_tool_calls: int = Field(default=8, ge=1, le=20)
+    max_verify_rounds: int = Field(default=2, ge=0, le=3)
     top_k: int = Field(default=5, ge=1, le=15)
     min_score: float = Field(default=0.55, ge=0.0, le=1.0)
     doc_ids: list[int] | None = None
@@ -200,6 +204,51 @@ class AgentStepItem(BaseModel):
     duration_ms: int = 0
 
 
+class ReviewPlanItem(BaseModel):
+    goal: str
+    filenames: list[str] = Field(default_factory=list)
+    code_language: str = "text"
+    focus_areas: list[str] = Field(default_factory=list)
+    planned_steps: list[str] = Field(default_factory=list)
+    available_tools: list[str] = Field(default_factory=list)
+    max_iterations: int = 5
+    max_tool_calls: int = 8
+
+
+class ToolCallAuditItem(BaseModel):
+    iteration: int
+    tool_call_id: str = ""
+    tool_name: str
+    arguments: dict = Field(default_factory=dict)
+    ok: bool
+    output: dict = Field(default_factory=dict)
+    error: str = ""
+    duration_ms: int = 0
+
+
+class ToolSchemaResponse(BaseModel):
+    name: str
+    description: str
+    input_schema: dict
+    output_schema: dict
+    anthropic_schema: dict
+    ollama_schema: dict
+
+
+class AgentGraphEdgeItem(BaseModel):
+    source: str
+    target: str
+    conditional: bool = False
+
+
+class AgentGraphResponse(BaseModel):
+    framework: str
+    pattern: str
+    nodes: list[str]
+    edges: list[AgentGraphEdgeItem]
+    mermaid: str
+
+
 class CodeReviewResponse(BaseModel):
     id: int
     conversation_id: int | None = None
@@ -217,6 +266,8 @@ class CodeReviewResponse(BaseModel):
     findings: list[ReviewFindingItem] = Field(default_factory=list)
     sources: list[SourceItem] = Field(default_factory=list)
     trace: list[AgentStepItem] = Field(default_factory=list)
+    plan: ReviewPlanItem | None = None
+    tool_calls: list[ToolCallAuditItem] = Field(default_factory=list)
     latency_ms: int = 0
     created_at: str
 
@@ -227,6 +278,8 @@ class AgentCapabilitiesResponse(BaseModel):
     default_model: str
     providers: dict
     rag: dict
+    tools: list[str] = Field(default_factory=list)
+    agent_loop: dict = Field(default_factory=dict)
     supported_focus: list[str]
     supported_strictness: list[str]
     supported_inputs: list[str]

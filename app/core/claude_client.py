@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from typing import Any
 
 import httpx
 
 from app.config import SETTINGS
+from app.core.review_tools import ToolCallSpec, ToolChatResponse
 
 
 class AnthropicError(RuntimeError):
@@ -118,6 +120,88 @@ class AnthropicClient:
                 if not text:
                     raise AnthropicError("Claude returned an empty response.", status_code=502)
                 return text
+        except AnthropicError:
+            raise
+        except httpx.ConnectError as exc:
+            raise AnthropicError(
+                "Could not connect to the Anthropic API. Check network connectivity.",
+                status_code=503,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise AnthropicError(
+                f"Claude did not respond within {self.timeout} seconds.",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AnthropicError("Unexpected HTTP error calling Anthropic API.", status_code=502) from exc
+
+    def chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        model_name: str | None = None,
+        system_prompt: str | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.2,
+    ) -> ToolChatResponse:
+        """Call Anthropic Messages API with native JSON-schema tool definitions (`tool_use`)."""
+        payload: dict[str, Any] = {
+            "model": (model_name or self.default_model).strip(),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": messages,
+            "tools": tools,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(
+                    f"{self.base_url}/v1/messages",
+                    headers=self._headers(),
+                    json=payload,
+                )
+                if resp.status_code == 401:
+                    raise AnthropicError("Anthropic API key is invalid or unauthorized.", status_code=401)
+                if resp.status_code == 429:
+                    raise AnthropicError("Anthropic API rate limit reached. Please retry shortly.", status_code=429)
+                if resp.status_code >= 400:
+                    detail = self._extract_error_detail(resp)
+                    raise AnthropicError(
+                        f"Anthropic API error (HTTP {resp.status_code}): {detail}",
+                        status_code=502,
+                    )
+                data = resp.json()
+                blocks = data.get("content") or []
+                text_parts: list[str] = []
+                tool_calls: list[ToolCallSpec] = []
+                for idx, block in enumerate(blocks):
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        piece = str(block.get("text") or "")
+                        if piece:
+                            text_parts.append(piece)
+                    elif btype == "tool_use":
+                        raw_input = block.get("input")
+                        args = raw_input if isinstance(raw_input, dict) else {}
+                        tool_calls.append(
+                            ToolCallSpec(
+                                id=str(block.get("id") or f"toolu_{idx + 1}"),
+                                name=str(block.get("name") or ""),
+                                arguments=args,
+                            )
+                        )
+                stop_reason = str(data.get("stop_reason") or ("tool_use" if tool_calls else "end_turn"))
+                return ToolChatResponse(
+                    text="\n".join(text_parts).strip(),
+                    tool_calls=tool_calls,
+                    stop_reason=stop_reason,
+                    assistant_message={"role": "assistant", "content": blocks},
+                )
         except AnthropicError:
             raise
         except httpx.ConnectError as exc:
