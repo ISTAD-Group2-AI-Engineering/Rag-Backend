@@ -109,6 +109,18 @@ class RAGDatabase:
                 conn.execute(
                     "ALTER TABLE documents ADD COLUMN doc_type TEXT NOT NULL DEFAULT 'pdf'"
                 )
+            review_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(code_reviews)").fetchall()
+            }
+            if "plan_json" not in review_cols:
+                conn.execute(
+                    "ALTER TABLE code_reviews ADD COLUMN plan_json TEXT DEFAULT NULL"
+                )
+            if "tool_calls_json" not in review_cols:
+                conn.execute(
+                    "ALTER TABLE code_reviews ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     # ---------- Conversations ----------
 
@@ -350,6 +362,16 @@ class RAGDatabase:
         d["findings"] = RAGDatabase._deserialize_sources(d.pop("findings_json", "[]"))
         d["sources"] = RAGDatabase._deserialize_sources(d.pop("sources_json", "[]"))
         d["trace"] = RAGDatabase._deserialize_sources(d.pop("trace_json", "[]"))
+        raw_plan = d.pop("plan_json", None)
+        if raw_plan:
+            try:
+                parsed_plan = json.loads(raw_plan)
+                d["plan"] = parsed_plan if isinstance(parsed_plan, dict) else None
+            except json.JSONDecodeError:
+                d["plan"] = None
+        else:
+            d["plan"] = None
+        d["tool_calls"] = RAGDatabase._deserialize_sources(d.pop("tool_calls_json", "[]"))
         return d
 
     def create_code_review(
@@ -370,6 +392,8 @@ class RAGDatabase:
         findings: list[dict],
         sources: list[dict],
         trace: list[dict],
+        plan: dict | None = None,
+        tool_calls: list[dict] | None = None,
         latency_ms: int = 0,
     ) -> dict:
         now = _utc_now()
@@ -381,9 +405,9 @@ class RAGDatabase:
                     conversation_id, title, input_type, code_language, filenames_json,
                     provider, model_used, verdict, overall_score, summary,
                     review_markdown, patched_code, findings_json, sources_json,
-                    trace_json, latency_ms, created_at
+                    trace_json, plan_json, tool_calls_json, latency_ms, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
@@ -401,6 +425,8 @@ class RAGDatabase:
                     json.dumps(findings, ensure_ascii=False),
                     json.dumps(sources, ensure_ascii=False),
                     json.dumps(trace, ensure_ascii=False),
+                    json.dumps(plan, ensure_ascii=False) if plan is not None else None,
+                    json.dumps(tool_calls or [], ensure_ascii=False),
                     int(latency_ms),
                     now,
                 ),

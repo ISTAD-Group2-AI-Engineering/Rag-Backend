@@ -5,11 +5,13 @@ import json
 import re
 import threading
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import httpx
 
 from app.config import SETTINGS
 from app.core.models import Hit
+from app.core.review_tools import ToolCallSpec, ToolChatResponse
 
 PROMPT_TEMPLATE = """You are a helpful, accurate assistant.
 
@@ -383,6 +385,105 @@ class OllamaClient:
         except httpx.TimeoutException as exc:
             raise OllamaError(
                 "Ollama timed out while streaming the answer.",
+                status_code=504,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise OllamaError("Ollama returned an unexpected error.", status_code=502) from exc
+
+    def chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        model_name: str | None = None,
+        num_predict: int | None = None,
+    ) -> ToolChatResponse:
+        """Call Ollama POST /api/chat with native JSON-schema tool calling (`tool_calls`)."""
+        model = model_name or SETTINGS.default_llm
+        effective_predict = num_predict if num_predict is not None else 1536
+        approx_chars = sum(len(str(m.get("content") or "")) for m in messages) + len(json.dumps(tools))
+        est_tokens = max(512, approx_chars // 3)
+        needed_ctx = est_tokens + effective_predict + 512
+        rounded_ctx = ((needed_ctx + 511) // 512) * 512
+        dynamic_ctx = min(SETTINGS.num_ctx, max(4096, rounded_ctx))
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "keep_alive": SETTINGS.keep_alive,
+            "options": {
+                "num_ctx": dynamic_ctx,
+                "num_predict": effective_predict,
+                "temperature": SETTINGS.temperature,
+            },
+        }
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                if resp.status_code == 404:
+                    raise OllamaError(
+                        f"Model '{model}' is not pulled in Ollama yet. Pull it first.",
+                        status_code=404,
+                    )
+                if resp.status_code >= 400:
+                    detail = self._extract_error(resp)
+                    raise OllamaError(
+                        f"Ollama tool-chat error (HTTP {resp.status_code}): {detail}",
+                        status_code=resp.status_code if 400 <= resp.status_code < 500 else 502,
+                    )
+                resp.raise_for_status()
+                data = resp.json()
+                message = data.get("message") or {}
+                content = str(message.get("content") or "").strip()
+                raw_calls = message.get("tool_calls") or []
+                tool_calls: list[ToolCallSpec] = []
+                for idx, call in enumerate(raw_calls):
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") or {}
+                    name = str(fn.get("name") or call.get("name") or "").strip()
+                    if not name:
+                        continue
+                    raw_args = fn.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            args = parsed_args if isinstance(parsed_args, dict) else {}
+                        except json.JSONDecodeError:
+                            args = {}
+                    elif isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        args = {}
+                    tool_calls.append(
+                        ToolCallSpec(
+                            id=str(call.get("id") or f"ollama_call_{idx + 1}"),
+                            name=name,
+                            arguments=args,
+                        )
+                    )
+                stop_reason = "tool_use" if tool_calls else str(data.get("done_reason") or "end_turn")
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                if raw_calls:
+                    assistant_msg["tool_calls"] = raw_calls
+                return ToolChatResponse(
+                    text=content,
+                    tool_calls=tool_calls,
+                    stop_reason=stop_reason,
+                    assistant_message=assistant_msg,
+                )
+        except OllamaError:
+            raise
+        except httpx.ConnectError as exc:
+            raise OllamaError(
+                "Could not connect to Ollama. Make sure the Ollama service is running.",
+                status_code=503,
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaError(
+                f"Ollama did not respond within {self.timeout} seconds.",
                 status_code=504,
             ) from exc
         except httpx.HTTPError as exc:

@@ -13,10 +13,14 @@ from app.core.code_reviewer_agent import (
     AgentStep,
     CodeFileInput,
     CodeReviewerAgent,
+    ToolCallingUnsupportedError,
+    inspect_submission,
     parse_review_output,
 )
+from app.core.langgraph_reviewer import LangGraphCodeReviewer
 from app.core.llm import OllamaError
 from app.core.models import Hit
+from app.core.review_tools import list_static_tool_specs
 
 if TYPE_CHECKING:
     from app.services.rag_service import RAGService
@@ -57,6 +61,7 @@ class CodeReviewService:
             default_ollama_model=rag_service.settings.default_llm,
             default_claude_model=rag_service.settings.claude_default_model,
         )
+        self.langgraph = LangGraphCodeReviewer(self.agent)
 
     def _split_doc_ids(self) -> tuple[set[int], set[int]]:
         docs = self.rag.db.list_documents(limit=500)
@@ -88,6 +93,24 @@ class CodeReviewService:
                 "indexed_code_files": len(code_ids),
                 "total_chunks": self.rag.index.count(),
                 "vector_db": self.rag.vector_db_kind,
+            },
+            "tools": [spec["name"] for spec in list_static_tool_specs()],
+            "agent_loop": {
+                "framework": "langgraph",
+                "pattern": "plan-thought-act-observe",
+                "function_calling": True,
+                "graph_nodes": [
+                    "plan",
+                    "agent_act",
+                    "tool_observe",
+                    "finalize_stop",
+                    "verify_findings",
+                    "self_verify",
+                    "self_refine",
+                ],
+                "max_iterations": self.rag.settings.code_review_max_iterations,
+                "max_tool_calls": self.rag.settings.code_review_max_tool_calls,
+                "max_verify_rounds": self.rag.settings.code_review_max_verify_rounds,
             },
             "supported_focus": [
                 "bugs",
@@ -185,6 +208,10 @@ class CodeReviewService:
         model: str | None = None,
         include_rag: bool = True,
         include_static_analysis: bool = True,
+        use_tool_calling: bool = True,
+        max_iterations: int | None = None,
+        max_tool_calls: int | None = None,
+        max_verify_rounds: int | None = None,
         top_k: int = 5,
         min_score: float = 0.55,
         doc_ids: list[int] | None = None,
@@ -202,29 +229,104 @@ class CodeReviewService:
             if (include_rag and self.rag.index.has_chunks())
             else None
         )
-
-        prepared = self.agent.prepare(
-            code=code,
-            filename=filename,
-            code_language=code_language,
-            files=files,
-            diff=diff,
-            focus=focus,
-            strictness=strictness,
-            instructions=instructions,
-            ui_language=language,
-            include_rag=include_rag,
-            include_static_analysis=include_static_analysis,
-            index=self.rag.index,
-            embedder=embedder,
-            top_k=top_k,
-            min_score=min_score,
-            doc_ids=scoped_doc_ids,
-            pdf_doc_ids=pdf_ids,
-            code_doc_ids=code_ids,
+        effective_iterations = (
+            self.rag.settings.code_review_max_iterations
+            if max_iterations is None
+            else max_iterations
+        )
+        effective_tool_calls = (
+            self.rag.settings.code_review_max_tool_calls
+            if max_tool_calls is None
+            else max_tool_calls
+        )
+        effective_verify_rounds = (
+            self.rag.settings.code_review_max_verify_rounds
+            if max_verify_rounds is None
+            else max_verify_rounds
         )
 
-        result = self.agent.run_review(prepared, provider=provider, model=model)
+        resolved_provider, resolved_model = self.agent.resolve_provider(provider=provider, model=model)
+        result = None
+        record_files: list[CodeFileInput] = []
+
+        if use_tool_calling and self.agent.supports_tool_calling(resolved_provider):
+            try:
+                t_inspect = time.perf_counter()
+                input_type, detected_lang, normalized_files = inspect_submission(
+                    code=code,
+                    filename=filename,
+                    language=code_language,
+                    files=files,
+                    diff=diff,
+                )
+                inspect_step = AgentStep(
+                    step="inspect",
+                    status="completed",
+                    summary=(
+                        f"Parsed {len(normalized_files)} file(s) "
+                        f"({sum(len(f.content.splitlines()) for f in normalized_files)} lines, "
+                        f"language={detected_lang}, input={input_type})."
+                    ),
+                    duration_ms=int((time.perf_counter() - t_inspect) * 1000),
+                )
+                result, _registry = self.langgraph.run(
+                    inspect_step=inspect_step,
+                    input_type=input_type,
+                    code_language=detected_lang,
+                    files=normalized_files,
+                    raw_diff=diff if input_type == "diff" else None,
+                    focus=[f.strip() for f in (focus or []) if f.strip()],
+                    strictness=strictness,
+                    instructions=instructions,
+                    ui_language=language,
+                    provider=resolved_provider,
+                    model_name=resolved_model,
+                    include_rag=include_rag,
+                    include_static_analysis=include_static_analysis,
+                    index=self.rag.index,
+                    embedder=embedder,
+                    min_score=min_score,
+                    doc_ids=scoped_doc_ids,
+                    pdf_doc_ids=pdf_ids,
+                    code_doc_ids=code_ids,
+                    max_iterations=effective_iterations,
+                    max_tool_calls=effective_tool_calls,
+                    max_verify_rounds=effective_verify_rounds,
+                )
+                record_files = normalized_files
+            except ToolCallingUnsupportedError:
+                result = None
+
+        if result is None:
+            prepared = self.agent.prepare(
+                code=code,
+                filename=filename,
+                code_language=code_language,
+                files=files,
+                diff=diff,
+                focus=focus,
+                strictness=strictness,
+                instructions=instructions,
+                ui_language=language,
+                include_rag=include_rag,
+                include_static_analysis=include_static_analysis,
+                index=self.rag.index,
+                embedder=embedder,
+                top_k=top_k,
+                min_score=min_score,
+                doc_ids=scoped_doc_ids,
+                pdf_doc_ids=pdf_ids,
+                code_doc_ids=code_ids,
+            )
+            result = self.agent.run_review(
+                prepared,
+                provider=provider,
+                model=model,
+                max_verify_rounds=effective_verify_rounds,
+                include_static_analysis=include_static_analysis,
+            )
+            record_files = prepared.files
+
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         review_title = self._build_title(result.filenames, result.input_type, title)
@@ -232,7 +334,7 @@ class CodeReviewService:
             conversation_id=conversation_id,
             save_to_conversation=save_to_conversation,
             title=review_title,
-            user_summary=self._build_user_chat_record(prepared.files, diff, instructions),
+            user_summary=self._build_user_chat_record(record_files, diff, instructions),
             review_markdown=result.review_markdown,
             model_used=f"{result.provider}:{result.model_used}",
             hits=result.hits,
@@ -255,6 +357,8 @@ class CodeReviewService:
             findings=result.findings,
             sources=_serialize_hits(result.hits),
             trace=result.trace,
+            plan=result.plan,
+            tool_calls=result.tool_calls,
             latency_ms=latency_ms,
         )
         return saved
@@ -276,6 +380,10 @@ class CodeReviewService:
         model: str | None = None,
         include_rag: bool = True,
         include_static_analysis: bool = True,
+        use_tool_calling: bool = True,
+        max_iterations: int | None = None,
+        max_tool_calls: int | None = None,
+        max_verify_rounds: int | None = None,
         top_k: int = 5,
         min_score: float = 0.55,
         doc_ids: list[int] | None = None,
@@ -295,6 +403,152 @@ class CodeReviewService:
                 if (include_rag and self.rag.index.has_chunks())
                 else None
             )
+            effective_iterations = (
+                self.rag.settings.code_review_max_iterations
+                if max_iterations is None
+                else max_iterations
+            )
+            effective_tool_calls = (
+                self.rag.settings.code_review_max_tool_calls
+                if max_tool_calls is None
+                else max_tool_calls
+            )
+            effective_verify_rounds = (
+                self.rag.settings.code_review_max_verify_rounds
+                if max_verify_rounds is None
+                else max_verify_rounds
+            )
+
+            resolved_provider, resolved_model = self.agent.resolve_provider(provider=provider, model=model)
+
+            # Prefer Plan-Act-Observe LLM function calling when supported by active provider/model
+            if use_tool_calling and self.agent.supports_tool_calling(resolved_provider):
+                try:
+                    t_inspect = time.perf_counter()
+                    input_type, detected_lang, normalized_files = inspect_submission(
+                        code=code,
+                        filename=filename,
+                        language=code_language,
+                        files=files,
+                        diff=diff,
+                    )
+                    inspect_step = AgentStep(
+                        step="inspect",
+                        status="completed",
+                        summary=(
+                            f"Parsed {len(normalized_files)} file(s) "
+                            f"({sum(len(f.content.splitlines()) for f in normalized_files)} lines, "
+                            f"language={detected_lang}, input={input_type})."
+                        ),
+                        duration_ms=int((time.perf_counter() - t_inspect) * 1000),
+                    )
+                    # Stream live LangGraph StateGraph node updates as SSE `event: step`
+                    result = None
+                    registry = None
+                    buffered_pre_act: list[AgentStep] = []
+                    act_started = False
+                    for kind, payload in self.langgraph.stream_events(
+                        inspect_step=inspect_step,
+                        input_type=input_type,
+                        code_language=detected_lang,
+                        files=normalized_files,
+                        raw_diff=diff if input_type == "diff" else None,
+                        focus=[f.strip() for f in (focus or []) if f.strip()],
+                        strictness=strictness,
+                        instructions=instructions,
+                        ui_language=language,
+                        provider=resolved_provider,
+                        model_name=resolved_model,
+                        include_rag=include_rag,
+                        include_static_analysis=include_static_analysis,
+                        index=self.rag.index,
+                        embedder=embedder,
+                        min_score=min_score,
+                        doc_ids=scoped_doc_ids,
+                        pdf_doc_ids=pdf_ids,
+                        code_doc_ids=code_ids,
+                        max_iterations=effective_iterations,
+                        max_tool_calls=effective_tool_calls,
+                        max_verify_rounds=effective_verify_rounds,
+                    ):
+                        if kind == "step":
+                            if not act_started and payload.step in ("inspect", "plan"):
+                                buffered_pre_act.append(payload)
+                                continue
+                            if not act_started:
+                                act_started = True
+                                for pre in buffered_pre_act:
+                                    yield f"event: step\ndata: {json.dumps(asdict(pre), ensure_ascii=False)}\n\n"
+                                buffered_pre_act.clear()
+                            yield f"event: step\ndata: {json.dumps(asdict(payload), ensure_ascii=False)}\n\n"
+                        elif kind == "result":
+                            result, registry = payload
+
+                    if result is None or registry is None:
+                        raise ToolCallingUnsupportedError("LangGraph did not produce a review result.")
+
+                    codebase_count = sum(1 for h in result.hits if h.chunk.doc_id in code_ids)
+                    guideline_count = len(result.hits) - codebase_count
+                    meta_payload = {
+                        "provider": result.provider,
+                        "model_used": result.model_used,
+                        "input_type": result.input_type,
+                        "code_language": result.code_language,
+                        "filenames": result.filenames,
+                        "static_signal_count": len(registry.observed_static_signals),
+                        "guideline_hit_count": guideline_count,
+                        "codebase_hit_count": codebase_count,
+                        "sources": _serialize_hits(result.hits),
+                        "plan": result.plan,
+                        "tool_calls": result.tool_calls,
+                    }
+                    yield f"event: meta\ndata: {json.dumps(meta_payload, ensure_ascii=False)}\n\n"
+
+                    # Stream review markdown cleanly in chunks so UI renders smoothly
+                    chunk_size = 120
+                    md = result.review_markdown
+                    for offset in range(0, len(md), chunk_size):
+                        piece = md[offset : offset + chunk_size]
+                        if piece:
+                            yield f"event: token\ndata: {json.dumps({'token': piece}, ensure_ascii=False)}\n\n"
+
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    review_title = self._build_title(result.filenames, result.input_type, title)
+                    linked_conv_id = self._link_conversation(
+                        conversation_id=conversation_id,
+                        save_to_conversation=save_to_conversation,
+                        title=review_title,
+                        user_summary=self._build_user_chat_record(normalized_files, diff, instructions),
+                        review_markdown=result.review_markdown,
+                        model_used=f"{result.provider}:{result.model_used}",
+                        hits=result.hits,
+                        latency_ms=latency_ms,
+                    )
+                    saved = self.rag.db.create_code_review(
+                        conversation_id=linked_conv_id,
+                        title=review_title,
+                        input_type=result.input_type,
+                        code_language=result.code_language,
+                        filenames=result.filenames,
+                        provider=result.provider,
+                        model_used=result.model_used,
+                        verdict=result.verdict,
+                        overall_score=result.overall_score,
+                        summary=result.summary,
+                        review_markdown=result.review_markdown,
+                        patched_code=result.patched_code,
+                        findings=result.findings,
+                        sources=_serialize_hits(result.hits),
+                        trace=result.trace,
+                        plan=result.plan,
+                        tool_calls=result.tool_calls,
+                        latency_ms=latency_ms,
+                    )
+                    yield f"event: done\ndata: {json.dumps({'review': saved}, ensure_ascii=False)}\n\n"
+                    return
+                except ToolCallingUnsupportedError:
+                    # Graceful fallback to direct SSE streaming for small models without native tools
+                    pass
 
             prepared = self.agent.prepare(
                 code=code,
@@ -378,7 +632,23 @@ class CodeReviewService:
             )
             yield f"event: step\ndata: {json.dumps(asdict(synth_step), ensure_ascii=False)}\n\n"
 
-            full_trace = [asdict(s) for s in [*prepared.trace, llm_step, synth_step]]
+            effective_verify_rounds = (
+                self.rag.settings.code_review_max_verify_rounds
+                if max_verify_rounds is None
+                else max_verify_rounds
+            )
+            patched_code, verify_steps = self.agent.verify_and_refine_patch(
+                prepared,
+                patched_code,
+                provider=resolved_provider,
+                model_name=resolved_model,
+                max_rounds=effective_verify_rounds,
+                include_static_analysis=include_static_analysis,
+            )
+            for v_step in verify_steps:
+                yield f"event: step\ndata: {json.dumps(asdict(v_step), ensure_ascii=False)}\n\n"
+
+            full_trace = [asdict(s) for s in [*prepared.trace, llm_step, synth_step, *verify_steps]]
             latency_ms = int((time.perf_counter() - started) * 1000)
             review_title = self._build_title(prepared.filenames, prepared.input_type, title)
 

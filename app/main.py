@@ -14,11 +14,14 @@ from app.core.claude_client import AnthropicError
 from app.core.code_loader import CodeExtractionError, decode_code_bytes, is_supported_code_filename
 from app.core.code_reviewer_agent import CodeFileInput
 from app.core.github_loader import GitHubFetchError, fetch_github_code
+from app.core.langgraph_reviewer import get_langgraph_topology
 from app.core.llm import OllamaError
 from app.core.pdf_loader import PDFExtractionError
 from app.core.report_pdf import build_code_review_pdf
+from app.core.review_tools import list_static_tool_specs
 from app.schemas import (
     AgentCapabilitiesResponse,
+    AgentGraphResponse,
     BatchUploadResponse,
     ChatRequest,
     ChatResponse,
@@ -37,6 +40,7 @@ from app.schemas import (
     ModelPullJobResponse,
     ModelsResponse,
     PullModelRequest,
+    ToolSchemaResponse,
     UploadFileError,
 )
 from app.services.rag_service import RAGService
@@ -518,6 +522,24 @@ def create_app(service: RAGService | None = None) -> FastAPI:
     def agent_capabilities(svc: RAGService = Depends(get_service)):
         return svc.code_reviewer.capabilities()
 
+    @app.get(
+        "/api/agent/tools",
+        response_model=list[ToolSchemaResponse],
+        tags=["Code Reviewer Agent"],
+    )
+    def agent_tools():
+        """List all Pydantic-validated code-review tools and their Anthropic/Ollama JSON schemas."""
+        return list_static_tool_specs()
+
+    @app.get(
+        "/api/agent/graph",
+        response_model=AgentGraphResponse,
+        tags=["Code Reviewer Agent"],
+    )
+    def agent_graph():
+        """Inspect the compiled LangGraph StateGraph nodes, conditional edges, and Mermaid diagram."""
+        return get_langgraph_topology()
+
     @app.post(
         "/api/agent/review",
         response_model=CodeReviewResponse,
@@ -553,6 +575,10 @@ def create_app(service: RAGService | None = None) -> FastAPI:
                 model=payload.model,
                 include_rag=payload.include_rag,
                 include_static_analysis=payload.include_static_analysis,
+                use_tool_calling=payload.use_tool_calling,
+                max_iterations=payload.max_iterations,
+                max_tool_calls=payload.max_tool_calls,
+                max_verify_rounds=payload.max_verify_rounds,
                 top_k=payload.top_k,
                 min_score=payload.min_score,
                 doc_ids=payload.doc_ids,
@@ -601,6 +627,10 @@ def create_app(service: RAGService | None = None) -> FastAPI:
             model=payload.model,
             include_rag=payload.include_rag,
             include_static_analysis=payload.include_static_analysis,
+            use_tool_calling=payload.use_tool_calling,
+            max_iterations=payload.max_iterations,
+            max_tool_calls=payload.max_tool_calls,
+            max_verify_rounds=payload.max_verify_rounds,
             top_k=payload.top_k,
             min_score=payload.min_score,
             doc_ids=payload.doc_ids,
